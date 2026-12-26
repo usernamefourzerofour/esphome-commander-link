@@ -13,21 +13,22 @@
 namespace esphome::commander_link {
 
 struct StickFrame {
-  enum class Page { HOME, PICK, START, HOLD, SEARCH, APPROVE, ACCEPTED, RETRY, OFF };
+  enum class Page { HOME, PICK, CONFIRM_HOLD, START, PAIR_HOLD, SEARCH, APPROVE, ACCEPTED, RETRY, OFF };
   Page page{Page::HOME};
   Feedback feedback{Feedback::NONE};
   Restore restore{Restore::INACTIVE};
-  int level{-1}, battery{-1}, sleep{-1}, target{-1};
-  unsigned timer{0};
+  int level{-1}, sleep{-1}, target{-1};
+  unsigned timer{0}, next{0};
   bool hold{false}, usb{false}, busy{false}, setting{false};
 
   bool operator==(const StickFrame &) const = default;
 
   static StickFrame capture(const CommanderLink &link, const StickControls &keys, uint32_t now,
-                            float reading, float charge, int selected, bool holding, bool powered, int remaining) {
+                            float reading, int selected, bool holding, bool powered, int remaining) {
     StickFrame f;
     if (link.shutdown_active()) {
       f.page = Page::OFF;
+      f.hold = holding;
       f.restore = link.restore();
       f.timer = link.shutdown_seconds();
     } else if (link.pairing()) {
@@ -36,22 +37,25 @@ struct StickFrame {
       f.busy = link.registering();
     } else if (keys.pair_hold_ms(now) >= 450) {
       f.timer = keys.pair_hold_ms(now) / 100;
-      f.page = Page::HOLD;
+      f.page = Page::PAIR_HOLD;
     } else if (link.feedback() == Feedback::PAIR_FAILED && !keys.editing()) {
       f.page = Page::RETRY;
     } else if (!link.paired()) {
       f.page = Page::START;
     } else {
       f.feedback = link.feedback();
-      f.page = keys.editing() ? Page::PICK : Page::HOME;
+      f.page = keys.confirming_hold() ? Page::CONFIRM_HOLD : keys.editing() ? Page::PICK : Page::HOME;
       f.level = keys.editing() ? keys.choice() * 25 : std::isfinite(reading) ? int(reading) : -1;
-      f.target = selected * 25;
-      f.battery = std::isfinite(charge) ? int(charge) : -1;
+      f.target = selected >= 0 && selected <= 4 ? selected * 25 : -1;
       f.busy = link.busy();
       f.setting = link.setting();
       f.hold = holding;
       f.usb = powered;
-      f.sleep = remaining <= 60 ? remaining : -1;
+      if (!keys.editing()) {
+        f.timer = keys.side_hold_ms(now) / 100;
+        f.sleep = remaining <= 60 ? remaining : -1;
+        if (!f.busy) f.next = link.check_seconds(now);
+      }
     }
     return f;
   }
@@ -83,12 +87,18 @@ struct StickFrame {
     };
     auto footer = [&](const char *s) { label(120, 119, s, muted, A::CENTER); };
 
+    // Landscape orientation: A is beside the LCD, B is above it.
+    auto point_to_a = [&](Color c) {
+      d.filled_rectangle(217, 63, 12, 5, c);
+      d.filled_triangle(227, 58, 236, 65, 227, 72, c);
+    };
+
     if (page == Page::OFF) {
       const bool done = restore == Restore::VERIFIED;
       const bool pending = restore == Restore::WAITING || restore == Restore::SENT;
       const Color accent = done ? mint : pending ? amber : coral;
       header("USB REMOVED", accent);
-      label(229, 14, "HOLD OFF", muted, A::CENTER_RIGHT);
+      label(229, 14, hold ? "HOLD PAUSED" : "HOLD OFF", muted, A::CENTER_RIGHT);
       std::snprintf(str, sizeof(str), "%02u", timer);
       d.print(10, 55, number, white, A::CENTER_LEFT, str, bg);
       label(12, 83, "SEC TO OFF", muted);
@@ -101,7 +111,7 @@ struct StickFrame {
       return;
     }
 
-    if (page != Page::HOME && page != Page::PICK) {
+    if (page != Page::HOME && page != Page::PICK && page != Page::CONFIRM_HOLD) {
       const bool prompt = page == Page::APPROVE;
       const Color accent = prompt ? amber : page == Page::RETRY ? coral : mint;
       header("PAIRING", accent);
@@ -140,52 +150,80 @@ struct StickFrame {
         heading(83, 47, "Approved", mint);
         label(84, 74, "Reading regen...", muted);
         footer("No more clicks needed");
-      } else if (page == Page::HOLD) {
+      } else if (page == Page::PAIR_HOLD) {
         heading(83, 47, timer < 30 ? "Keep holding" : timer <= 200 ? "Release A" : "Cancelled", white);
-        label(84, 74, "Pair Commander", muted);
+        label(84, 69, "Pair Commander", muted);
+        if (timer <= 200) point_to_a(accent);
         track(timer, 30, accent);
         footer("Park first and close the S3XY app");
       } else {
         heading(83, 47, page == Page::RETRY ? "Pairing failed" : "Pair device", white);
-        label(84, 74, "Hold A for 3 seconds", muted);
+        label(84, 69, "Hold A for 3s", accent);
+        point_to_a(accent);
         footer("Park first and close the S3XY app");
       }
       return;
     }
 
     const bool pick = page == Page::PICK;
-    const Color accent = pick ? sky : mint;
-    header(pick ? "SET REGEN" : "REGEN", accent);
-    if (hold) label(133, 14, "HOLD", amber, A::CENTER);
-    if (battery >= 0)
-      std::snprintf(str, sizeof(str), "CAR %d%%", battery);
-    else
-      std::snprintf(str, sizeof(str), "CAR --");
-    label(229, 14, str, muted, A::CENTER_RIGHT);
+    const bool confirm = page == Page::CONFIRM_HOLD;
+    const bool editing = pick || confirm;
+    const Color accent = confirm ? amber : pick ? sky : mint;
+    header(confirm ? "HOLD" : pick ? "ADJUST" : "REGEN", accent);
+    d.filled_triangle(105, 12, 112, 3, 119, 12, accent);
+    d.filled_rectangle(110, 11, 5, 11, accent);
+    label(125, 14, "B", accent);
+    label(139, 14, confirm ? "Cancel" : pick ? "Next" : "Adjust", white);
+    label(229, 14, usb ? "USB" : "BAT", muted, A::CENTER_RIGHT);
     if (level >= 0) std::snprintf(str, sizeof(str), "%d", level);
-    d.print(100, 54, number, white, A::CENTER_RIGHT, level >= 0 ? str : "--", bg);
-    heading(102, 64, "%", accent);
+    d.print(97, 54, number, white, A::CENTER_RIGHT, level >= 0 ? str : "--", bg);
+    heading(99, 64, "%", accent);
 
     // Four groups of five sloped bars, one group per 25% of regen.
     for (int i = 0; i < 20; ++i) {
-      const int x = 138 + i * 4 + (i / 5) * 3;
-      const int h = 9 + i * 2;
-      const Color c = i * 5 >= level ? divider : pick ? Color(68, 140 + i * 5, 255) :
-                                                       Color(38, 163 + i * 4, 250 - i * 4);
-      d.filled_rectangle(x, 78 - h, 3, h, c);
+      const int x = 11 + i * 5 + (i / 5) * 3;
+      const int h = 5 + i * 2 / 3;
+      const Color lit = confirm ? amber : pick ? Color(68, 140 + i * 5, 255) : Color(38, 163 + i * 4, 250 - i * 4);
+      d.filled_rectangle(x, 99 - h, 4, h, i * 5 >= level ? divider : lit);
+    }
+
+    if (confirm) {
+      label(182, 39, hold ? "Turn Hold off?" : "Turn Hold on?", amber, A::CENTER);
+    } else if (pick) {
+      label(182, 39, !hold ? "Set once" : usb ? "Set + Hold" : "Hold on USB", accent, A::CENTER);
+    } else if (timer >= 3) {
+      label(182, 39, timer < 10 ? "Keep holding" : timer <= 200 ? "Release B" : "Cancelled", amber, A::CENTER);
+    } else if (sleep >= 0) {
+      std::snprintf(str, sizeof(str), "Sleep %ds", sleep);
+      label(182, 39, str, muted, A::CENTER);
+    } else {
+      label(182, 39, "B 1s for Hold", muted, A::CENTER);
+    }
+    label(editing ? 141 : 155, 65, "A", accent);
+    label(210, 65, editing ? "Confirm" : "Check", white, A::CENTER_RIGHT);
+    point_to_a(accent);
+    if (editing) {
+      label(182, 91, confirm ? "Saved level" : "B 1s to cancel", muted, A::CENTER);
+    } else if (busy) {
+      label(182, 91, setting ? "Updating..." : "Checking...", sky, A::CENTER);
+    } else {
+      std::snprintf(str, sizeof(str), "Next %u:%02u", next / 60, next % 60);
+      label(182, 91, str, sky, A::CENTER);
     }
 
     Color status_color = accent;
     const char *status = "Last reading";
-    if (pick) {
-      status = "Hold B to cancel";
+    if (confirm) {
+      status = hold ? "Disable Hold" : "Enable on USB";
+    } else if (pick) {
+      status = "New level";
     } else if (setting) {
       std::snprintf(str, sizeof(str), "Setting %d%%...", target);
       status = str;
       status_color = sky;
     } else if (busy) {
-      status = "Checking...";
-      status_color = sky;
+      status = level < 0 ? "Waiting for data" : "Last reading";
+      status_color = muted;
     } else if (feedback == Feedback::UNREACHABLE || feedback == Feedback::REJECTED ||
                feedback == Feedback::UNCONFIRMED || feedback == Feedback::NO_DATA) {
       status = feedback == Feedback::UNREACHABLE ? "Offline / last read" :
@@ -200,19 +238,15 @@ struct StickFrame {
       status = "Waiting for data";
       status_color = muted;
     }
-    d.filled_circle(14, 95, 3, status_color);
-    label(24, 95, status, status_color);
-    if (sleep >= 0 && !pick) {
-      std::snprintf(str, sizeof(str), "Sleep %ds", sleep);
-      label(229, 95, str, muted, A::CENTER_RIGHT);
+    d.filled_rectangle(10, 106, 220, 1, divider);
+    d.filled_circle(14, 120, 3, status_color);
+    label(24, 120, status, status_color);
+    if (hold && target >= 0) {
+      std::snprintf(str, sizeof(str), "HOLD %d%%", target);
+      label(229, 120, usb ? str : "PAUSED", amber, A::CENTER_RIGHT);
     } else {
-      label(229, 95, usb ? "USB" : "BAT", muted, A::CENTER_RIGHT);
+      label(229, 120, "HOLD OFF", muted, A::CENTER_RIGHT);
     }
-    d.filled_rectangle(10, 108, 220, 1, divider);
-    label(12, 121, "A", accent);
-    label(29, 121, pick ? "Confirm" : "Check", white);
-    label(139, 121, "B", accent);
-    label(156, 121, pick ? "Next" : "Adjust", white);
   }
 };
 

@@ -5,7 +5,17 @@ esphome:
   min_version: 2026.11.0
   project:
     name: usernamefourzerofour.commander-link
-    version: "0.2.0"
+    version: "0.2.1"
+  on_boot:
+    # After the template select starts, restore its existing ESPHome key.
+    # Publishing the preference must never enqueue a manual vehicle command.
+    - priority: 799
+      then:
+        - lambda: |-
+            id(regen_pref) = id(regen_choice).make_entity_preference<size_t>();
+            size_t index;
+            if (id(regen_pref).load(&index) && id(regen_choice).has_index(index))
+              id(regen_choice).publish_state(index);
 
 # Keep working in the car, away from Wi-Fi and Home Assistant.
 wifi:
@@ -23,7 +33,6 @@ esp32_ble_tracker:
 commander_link:
   id: commander
   level_sensor: regen_level
-  battery_sensor: car_battery
   status_sensor: commander_status
   level_select: regen_choice
   hold_switch: hold_regen
@@ -37,14 +46,6 @@ sensor:
     unit_of_measurement: "%"
     accuracy_decimals: 0
     update_interval: never
-  - platform: template
-    id: car_battery
-    name: Car battery
-    device_class: battery
-    state_class: measurement
-    unit_of_measurement: "%"
-    accuracy_decimals: 0
-    update_interval: never
 
 text_sensor:
   - platform: template
@@ -54,6 +55,10 @@ text_sensor:
     entity_category: diagnostic
     update_interval: never
 
+globals:
+  - id: regen_pref
+    type: ESPPreferenceObject
+
 select:
   - platform: template
     id: regen_choice
@@ -62,10 +67,17 @@ select:
     # The order is the level index used by the component.
     options: ["0 %", "25 %", "50 %", "75 %", "100 %"]
     initial_option: "100 %"
-    restore_value: true
-    optimistic: true
+    # A template select otherwise saves even a rejected change during shutdown.
+    restore_value: false
+    optimistic: false
     set_action:
-      - lambda: id(commander).request_level(id(regen_choice).index_of(x.c_str()).value_or(99));
+      - lambda: |-
+          const size_t index = id(regen_choice).index_of(x.c_str()).value_or(99);
+          if (id(commander).request_level(index)) {
+            id(regen_choice).publish_state(index);
+            id(regen_pref).save(&index);
+            global_preferences->sync();
+          }
 
 switch:
   - platform: template
@@ -73,11 +85,18 @@ switch:
     name: Hold regen
     icon: mdi:lock-check
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
+    restore_mode: RESTORE_DEFAULT_ON
     on_turn_on:
-      - lambda: id(commander).check_now();
+      - lambda: |-
+          if (id(commander).pairing() || id(commander).shutdown_active())
+            id(hold_regen).turn_off();
+          else
+            id(commander).check_now();
+          global_preferences->sync();
     on_turn_off:
-      - lambda: id(commander).stop_hold();
+      - lambda: |-
+          id(commander).stop_hold();
+          global_preferences->sync();
 
 number:
   - platform: template

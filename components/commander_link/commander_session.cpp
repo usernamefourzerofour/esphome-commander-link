@@ -13,7 +13,7 @@ static constexpr uint32_t REQ_REFRESH = 48, FIELD_REFRESH = 59;
 static constexpr uint32_t REQ_SUBSCRIBE = 124, FIELD_SUBSCRIBE = 135;
 static constexpr uint32_t PUSH_VEHICLE_DATA = 16, FIELD_VEHICLE_DATA = 25;
 
-static constexpr uint32_t DATA_REGEN = 67, DATA_BATTERY = 111;
+static constexpr uint32_t DATA_REGEN = 67;
 static constexpr uint32_t ACTION_REGEN = 5, SWITCH_ON_OFF = 1;
 static constexpr uint32_t REGEN_SET_FIRST = 10;  // 10..14 = set 0, 25, 50, 75, 100 %
 
@@ -169,7 +169,6 @@ void Session::subscribe_(uint32_t now) {
   uint8_t fields[8], body[16];
   pb_out list = {fields, 0, sizeof(fields), 0}, out = {body, 0, sizeof(body), 0};
   pb_varint(&list, DATA_REGEN);
-  pb_varint(&list, DATA_BATTERY);
   pb_b(&out, 13, fields, list.n);
   this->request_(REQ_SUBSCRIBE, FIELD_SUBSCRIBE, body, out.n, Step::SUBSCRIBE, now);
 }
@@ -255,7 +254,7 @@ void Session::on_reply(const uint8_t *data, size_t len, uint32_t now) {
       if (status != 0) {
         this->finish_(Result::NO_DATA);
       } else {
-        // Values are pushed when they change. Ask for the current ones too.
+        // Changes are pushed automatically. Ask for the current value too.
         this->request_(REQ_REFRESH, FIELD_REFRESH, nullptr, 0, Step::REFRESH, now);
       }
       break;
@@ -285,12 +284,10 @@ void Session::on_push(const uint8_t *data, size_t len, uint32_t now) {
   const uint8_t *body;
   size_t body_len;
   if (!pb_ok(data, len) || !pb_get_u(data, len, 1, &type) || type != PUSH_VEHICLE_DATA ||
-      !pb_get_b(data, len, FIELD_VEHICLE_DATA, &body, &body_len) || !pb_ok(body, body_len))
+      !pb_get_b(data, len, FIELD_VEHICLE_DATA, &body, &body_len) || !pb_ok(body, body_len) ||
+      !pb_get_u(body, body_len, DATA_REGEN, &value))
     return;
-  if (pb_get_u(body, body_len, DATA_BATTERY, &value))
-    this->report_.battery = value <= 100 ? static_cast<int>(value) : -1;
-  if (pb_get_u(body, body_len, DATA_REGEN, &value))
-    this->report_.regen_raw = value <= 200 ? static_cast<int>(value) : -1;
+  this->report_.regen_raw = value <= 200 ? static_cast<int>(value) : -1;
   this->check_reading_(now);
 }
 
@@ -299,15 +296,12 @@ void Session::check_reading_(uint32_t now) {
   if (this->step_ == Step::READ && current >= 0) {
     if (this->job_.level >= 0 && current != this->job_.level) {
       this->act_(now);
-    } else if (this->report_.battery >= 0 || this->job_.usb_reset) {
-      // Shutdown has a hard deadline. Do not lose a confirmed reset while
-      // waiting for unrelated telemetry at the end of the countdown.
+    } else {
       this->finish_(Result::OK);
     }
-  } else if (this->step_ == Step::VERIFY) {
-    this->report_.action_confirmed = current == this->job_.level;
-    if (this->report_.action_confirmed && (this->report_.battery >= 0 || this->job_.usb_reset))
-      this->finish_(Result::OK);
+  } else if (this->step_ == Step::VERIFY && current == this->job_.level) {
+    this->report_.action_confirmed = true;
+    this->finish_(Result::OK);
   }
 }
 
@@ -323,18 +317,15 @@ void Session::tick(uint32_t now) {
       }
       break;
     case Step::READ:
-      // Separate battery and regen pushes share the original read deadline.
-      // Missing battery alone must never trigger a write.
-      if (level_from_raw(this->report_.regen_raw) >= 0) {
-        this->finish_(Result::OK);
-      } else if (this->job_.level >= 0 && this->job_.even_if_unknown) {
+      // A valid reading already advanced the session. Hold never acts blind.
+      if (this->job_.level >= 0 && this->job_.even_if_unknown) {
         this->act_(now);
       } else {
         this->finish_(Result::NO_DATA);
       }
       break;
     case Step::VERIFY:
-      this->finish_(Result::OK);  // Keep the actual confirmation, even with no battery.
+      this->finish_(Result::OK);  // Accepted, but no matching reading arrived.
       break;
     case Step::HELLO:
     case Step::PROOF:

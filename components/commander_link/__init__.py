@@ -32,7 +32,6 @@ CommanderLink = commander_link_ns.class_(
 # Option -> (entity type, setter). All entities are defined in the package YAML.
 ENTITIES = {
     "level_sensor": (sensor.Sensor, "set_level_sensor"),
-    "battery_sensor": (sensor.Sensor, "set_battery_sensor"),
     "status_sensor": (text_sensor.TextSensor, "set_status_sensor"),
     "level_select": (select.Select, "set_level_select"),
     "hold_switch": (switch.Switch, "set_hold_switch"),

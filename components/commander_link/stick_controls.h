@@ -87,16 +87,21 @@ class StickPower {
 
 class StickControls {
  public:
-  enum Action : int { NONE = -1, CHECK = -2, PAIR = -3 };  // 0..4 select a level
+  enum Action : int { NONE = -1, CHECK = -2, PAIR = -3, HOLD_ON = -4, HOLD_OFF = -5 };  // 0..4 select a level
   int choice() const { return this->choice_; }
   bool editing() const { return this->choice_ >= 0; }
+  bool confirming_hold() const { return this->hold_action_ != NONE; }
   bool lit() const { return this->lit_; }
   unsigned pair_hold_ms(uint32_t now) const {
     return this->front_ && !this->editing() ? now - this->down_ : 0;
   }
+  unsigned side_hold_ms(uint32_t now) const {
+    return this->side_ && !this->editing() ? now - this->down_ : 0;
+  }
   void wake(uint32_t now) { this->last_use_ = now; }
   void cancel() {
     this->choice_ = NONE;
+    this->hold_action_ = NONE;
     this->front_ = this->side_ = false;
   }
   void press(bool front, uint32_t now, bool locked) {
@@ -112,8 +117,8 @@ class StickControls {
     this->side_ = !front;
     this->down_ = now;
   }
-  int release(bool front, uint32_t now, bool locked, bool paired, int current) {
-    if (locked || this->expired_(now)) {
+  int release(bool front, uint32_t now, bool locked, bool paired, int current, int target, bool holding) {
+    if (locked || this->expired_(now, target, holding)) {
       this->cancel();
       return NONE;
     }
@@ -124,7 +129,20 @@ class StickControls {
     if (duration < 50)
       return NONE;
     this->wake(now);
+    if (this->confirming_hold()) {
+      const auto action = paired && front && duration < 1000 ? this->hold_action_ : NONE;
+      this->cancel();
+      return action;
+    }
     if (duration >= 1000) {
+      if (!front && !this->editing() && paired && duration <= 20000 && target >= 0 && target <= 4) {
+        // Hold follows Set regen, which may differ from the last car reading.
+        // Capture both values so A can only apply the change shown on screen.
+        this->choice_ = target;
+        this->hold_action_ = holding ? HOLD_OFF : HOLD_ON;
+        this->selected_ = now;
+        return NONE;
+      }
       const bool pair = front && !this->editing() && duration >= 3000 && duration <= 20000;
       this->cancel();
       return pair ? PAIR : NONE;
@@ -143,8 +161,8 @@ class StickControls {
   }
   // Returns whether the backlight should be on. Keep foreground interactions
   // visible through the last confirmation, even with a short screen timeout.
-  bool update(uint32_t now, unsigned timeout_s, bool locked, bool setting) {
-    if (locked || this->expired_(now))
+  bool update(uint32_t now, unsigned timeout_s, bool locked, bool setting, int target, bool holding) {
+    if (locked || this->expired_(now, target, holding))
       this->cancel();
     if (locked || setting || this->editing() || this->front_ || this->side_)
       this->wake(now);
@@ -153,8 +171,13 @@ class StickControls {
   }
 
  private:
-  bool expired_(uint32_t now) const { return this->editing() && now - this->selected_ >= 10000; }
+  bool expired_(uint32_t now, int target, bool holding) const {
+    if (this->confirming_hold() && (target != this->choice_ || holding != (this->hold_action_ == HOLD_OFF)))
+      return true;
+    return this->editing() && now - this->selected_ >= 10000;
+  }
   uint32_t down_{0}, selected_{0}, last_use_{0};
+  Action hold_action_{NONE};
   int choice_{NONE};
   bool lit_{false}, front_{false}, side_{false};
 };

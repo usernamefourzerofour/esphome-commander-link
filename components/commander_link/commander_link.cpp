@@ -81,6 +81,10 @@ unsigned CommanderLink::approval_seconds() const {
   return this->pairing_ ? this->session_.approval_seconds(millis()) : 0;
 }
 
+unsigned CommanderLink::check_seconds(uint32_t now) const {
+  return seconds_to_check(now, this->next_check_, this->next_attempt_);
+}
+
 unsigned CommanderLink::shutdown_seconds() const {
   const auto left = until(this->shutdown_at_, millis());
   return this->shutdown_active() && left > 0 ? (left + 999) / 1000 : 0;
@@ -106,7 +110,8 @@ void CommanderLink::usb_removed() {
   const bool allowed = this->paired() && !this->pairing_;
   this->shutdown_at_ = now + SHUTDOWN_DELAY;
   this->pairing_ = false;
-  this->disarm_();
+  // Discard all work, but keep the user's Hold switch and selected target.
+  this->stop_hold();
   // Start a fresh read on the approved device. Never reuse a pre-unplug
   // reading, the address discovered by pairing or a partially completed job.
   if (this->phase_ != Phase::IDLE && this->phase_ != Phase::CLOSING)
@@ -116,12 +121,16 @@ void CommanderLink::usb_removed() {
 }
 
 void CommanderLink::usb_returned() {
-  if (!this->shutdown_active())
+  if (!this->shutdown_active()) {
+    // This also covers plugging in after a battery-only start.
+    if (this->paired() && !this->pairing_ && this->holding_())
+      this->check_now();
     return;
+  }
   const auto now = millis();
   if (this->phase_ != Phase::IDLE && this->phase_ != Phase::CLOSING)
     this->close_(now);
-  this->disarm_();
+  this->stop_hold();
   this->restore_ = Restore::INACTIVE;
   this->feedback_ = Feedback::NONE;
   this->publish_status_(this->paired() ? "USB restored: checking regen" : "Not paired");
@@ -135,6 +144,10 @@ void CommanderLink::stop_hold() {
 
 void CommanderLink::disarm_() {
   this->stop_hold();
+  // Keep the factory 100% preference across the very first approval.
+  // Never transfer another Commander's saved Hold to a new pairing.
+  if (!this->stored_.address && !this->paired() && this->selected_level_() == LEVEL_COUNT - 1)
+    return;
   if (this->holding_()) {
     this->hold_switch_->turn_off();
     global_preferences->sync();
@@ -159,23 +172,26 @@ void CommanderLink::pair() {
 void CommanderLink::check_now() {
   // The Hold switch also invokes this method on enable. Never let a change
   // during pairing be restored later on either Commander.
-  if (this->pairing_ || this->shutdown_active()) {
+  if (this->shutdown_active())
+    return;
+  if (this->pairing_) {
     this->disarm_();
     return;
   }
   this->next_check_ = this->next_attempt_ = millis();
 }
 
-void CommanderLink::request_level(int level) {
+bool CommanderLink::request_level(int level) {
   if (this->pairing_ || this->shutdown_active() || level < 0 || level >= LEVEL_COUNT)
-    return;
+    return false;
   if (!this->stored_.approved) {
     this->publish_status_("Not paired");
-    return;
+    return false;
   }
   const uint32_t now = millis();
   this->requests_.set(level, now);
   this->next_attempt_ = now;
+  return true;
 }
 
 void CommanderLink::plan_(uint32_t now) {
@@ -219,8 +235,6 @@ void CommanderLink::publish_readings_(const Report &report) {
   const int level = level_from_raw(report.regen_raw);
   if (this->level_sensor_ != nullptr)
     this->level_sensor_->publish_state(level >= 0 ? level_percent(level) : NAN);
-  if (this->battery_sensor_ != nullptr)
-    this->battery_sensor_->publish_state(report.battery >= 0 ? report.battery : NAN);
 }
 
 void CommanderLink::fail_(const char *status, uint32_t now) {
@@ -453,7 +467,7 @@ void CommanderLink::start_session_() {
     this->close_(now);
     return;
   } else {
-    const int hold_level = this->holding_() ? this->selected_level_() : -1;
+    const int hold_level = this->hold_target_();
     this->job_ = this->requests_.plan(hold_level);
     if (!this->job_.even_if_unknown && hold_level >= 0 && !this->hold_.may_send(hold_level, now))
       this->job_.level = -1;
@@ -480,7 +494,7 @@ bool CommanderLink::claim_action(const Job &job, uint32_t now) {
   }
   if (this->shutdown_active() || (this->power_check_ && !this->power_check_(false)))
     return false;
-  return this->requests_.claim(job, this->holding_() ? this->selected_level_() : -1, now);
+  return this->requests_.claim(job, this->hold_target_(), now);
 }
 
 bool CommanderLink::exchange(Endpoint endpoint, const uint8_t *data, size_t len) {
@@ -528,13 +542,12 @@ void CommanderLink::session_finished_(uint32_t now) {
   if (result == Result::OK)
     this->requests_.complete(this->job_);
 
-  // A completed poll replaces each field independently. Do not mix a fresh
-  // regen sample with last trip's battery percentage or vice versa.
+  // A completed poll with no usable reading invalidates the previous level.
   if (result == Result::OK || result == Result::NO_DATA || result == Result::CANCELLED || report.action_sent) {
     this->misses_ = 0;
     this->publish_readings_(report);
   }
-  ESP_LOGD(TAG, "Regen raw %d, battery %d, action sent %s, confirmed %s", report.regen_raw, report.battery,
+  ESP_LOGD(TAG, "Regen raw %d, action sent %s, confirmed %s", report.regen_raw,
            YESNO(report.action_sent), YESNO(report.action_confirmed));
 
   switch (result) {
@@ -547,11 +560,9 @@ void CommanderLink::session_finished_(uint32_t now) {
       else if (was_request || report.action_confirmed)
         this->feedback_ = Feedback::SET;
       if (report.action_confirmed) {
-        this->publish_status_(report.battery < 0 ? "Regen set, battery unavailable" : "Regen set");
+        this->publish_status_("Regen set");
       } else if (report.action_sent) {
         this->publish_status_("Regen sent, but the car did not confirm it");
-      } else if (report.battery < 0) {
-        this->publish_status_(was_pairing ? "Paired, battery unavailable" : "Regen read, battery unavailable");
       } else {
         this->publish_status_(was_pairing ? "Paired" : "OK");
       }

@@ -126,22 +126,22 @@ static void buttons() {
   auto tap = [&](bool front, unsigned duration = 100, int current = 2, bool paired = true) {
     c.press(front, now, false);
     now += duration;
-    return c.release(front, now, false, paired, current);
+    return c.release(front, now, false, paired, current, 2, false);
   };
-  assert(c.update(now, 5, false, false));
+  assert(c.update(now, 5, false, false, 2, false));
   assert(tap(true, 49) == C::NONE && tap(true, 50) == C::CHECK);
   c.press(true, now, false);
   assert(c.pair_hold_ms(now + 2100) == 2100);
   now += 2999;
-  assert(c.release(true, now, false, false, -1) == C::NONE);
+  assert(c.release(true, now, false, false, -1, 2, false) == C::NONE);
   assert(tap(true, 3000, -1, false) == C::PAIR && tap(true, 20001) == C::NONE);
   assert(tap(false, 100, -1, false) == C::NONE && !c.editing());
   now += 5000;
-  assert(!c.update(now, 5, false, false));
+  assert(!c.update(now, 5, false, false, 2, false));
   c.press(false, now, false);  // first B only wakes
-  assert(c.update(now, 5, false, false));
+  assert(c.update(now, 5, false, false, 2, false));
   now += 100;
-  assert(c.release(false, now, false, true, 2) == C::NONE && !c.editing());
+  assert(c.release(false, now, false, true, 2, 2, false) == C::NONE && !c.editing());
   for (int current = -1; current <= 4; ++current) {
     for (int i = 0; i <= 5; ++i) {
       assert(tap(false, 100, current) == C::NONE);
@@ -161,17 +161,100 @@ static void buttons() {
   assert(tap(true) == C::NONE && !c.editing());
   assert(tap(false) == C::NONE);
   now += 9999;
-  assert(c.update(now, 5, false, false) && c.editing());
-  assert(c.update(++now, 5, false, false) && !c.editing());
+  assert(c.update(now, 5, false, false, 2, false) && c.editing());
+  assert(c.update(++now, 5, false, false, 2, false) && !c.editing());
   assert(tap(true) == C::CHECK);
   assert(tap(false) == C::NONE);
   c.press(true, now, false);
-  assert(c.update(now, 5, true, false) && !c.editing());
-  assert(c.release(true, now + 100, false, true, 2) == C::NONE);
+  assert(c.update(now, 5, true, false, 2, false) && !c.editing());
+  assert(c.release(true, now + 100, false, true, 2, 2, false) == C::NONE);
   c.press(true, now + 200, true);
-  assert(c.release(true, now + 3300, false, true, 2) == C::NONE);
-  assert(c.update(now + 10000, 5, false, true));
-  assert(c.update(now + 20000, 0, false, false));
+  assert(c.release(true, now + 3300, false, true, 2, 2, false) == C::NONE);
+  assert(c.update(now + 10000, 5, false, true, 2, false));
+  assert(c.update(now + 20000, 0, false, false, 2, false));
+}
+
+static void hold_preview() {
+  using C = StickControls;
+  C c;
+  uint32_t now = 5000;
+  int target = 1;  // 25% selected even though the last reading is 100%.
+  bool holding = false;
+  auto press = [&](bool front, unsigned duration, bool paired = true) {
+    c.press(front, now, false);
+    now += duration;
+    return c.release(front, now, false, paired, 4, target, holding);
+  };
+  auto preview = [&]() {
+    assert(press(false, 1000) == C::NONE && c.editing() && c.confirming_hold());
+    assert(c.choice() == target);
+  };
+
+  assert(!c.update(now, 5, false, false, target, holding));
+  assert(press(false, 1500) == C::NONE && !c.editing());  // Wake only.
+  assert(c.update(now, 5, false, false, target, holding));
+  assert(press(false, 999) == C::NONE && c.editing() && !c.confirming_hold());
+  assert(press(false, 1000) == C::NONE && !c.editing());  // Cancel level picker.
+  assert(press(false, 1000, false) == C::NONE && !c.editing());
+  assert(press(false, 20001) == C::NONE && !c.editing());
+  for (int invalid : {-1, 5, 99}) {
+    target = invalid;
+    assert(press(false, 1000) == C::NONE && !c.editing());
+  }
+
+  for (int level = 0; level <= 4; ++level) {
+    target = level;
+    for (bool enabled : {false, true}) {
+      holding = enabled;
+      preview();
+      assert(press(true, 100) == (enabled ? C::HOLD_OFF : C::HOLD_ON));
+      assert(!c.editing() && press(true, 100) == C::CHECK);
+    }
+  }
+
+  for (unsigned duration : {100, 1000}) {
+    preview();
+    assert(press(false, duration) == C::NONE && !c.editing());
+  }
+  preview();
+  c.press(true, now, false);
+  assert(c.pair_hold_ms(now + 2000) == 0);
+  now += 3000;
+  assert(c.release(true, now, false, true, 4, target, holding) == C::NONE && !c.editing());
+  preview();
+  assert(press(true, 100, false) == C::NONE && !c.editing());
+  preview();
+  c.press(true, now, false);
+  now += 100;
+  assert(c.release(true, now, true, true, 4, target, holding) == C::NONE && !c.editing());
+  preview();
+  c.press(true, now, false);
+  c.press(false, now + 50, false);
+  now += 100;
+  assert(c.release(true, now, false, true, 4, target, holding) == C::NONE && !c.editing());
+  assert(c.release(false, now, false, true, 4, target, holding) == C::NONE && !c.editing());
+
+  // A stale preview cannot undo a remote change, even between display ticks.
+  for (bool change_target : {false, true}) {
+    for (bool refresh : {false, true}) {
+      preview();
+      c.press(true, now, false);
+      if (change_target)
+        target = (target + 1) % 5;
+      else
+        holding = !holding;
+      now += 100;
+      if (refresh)
+        assert(c.update(now, 5, false, false, target, holding) && !c.editing());
+      assert(c.release(true, now, false, true, 4, target, holding) == C::NONE && !c.editing());
+    }
+  }
+
+  now = UINT32_MAX - 4000U;
+  preview();
+  now += 9900;
+  assert(c.update(now, 5, false, false, target, holding) && c.confirming_hold());
+  assert(press(true, 100) == C::NONE && !c.editing());
 }
 
 int main() {
@@ -179,5 +262,6 @@ int main() {
   cable();
   wake();
   buttons();
+  hold_preview();
   std::puts("stick_controls_test: passed");
 }

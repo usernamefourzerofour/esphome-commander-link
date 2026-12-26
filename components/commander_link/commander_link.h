@@ -33,7 +33,6 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
 
   void set_fixed_address(uint64_t address) { this->fixed_address_ = address; }
   void set_level_sensor(sensor::Sensor *sensor) { this->level_sensor_ = sensor; }
-  void set_battery_sensor(sensor::Sensor *sensor) { this->battery_sensor_ = sensor; }
   void set_status_sensor(text_sensor::TextSensor *sensor) { this->status_sensor_ = sensor; }
   void set_level_select(select::Select *select) { this->level_select_ = select; }
   void set_hold_switch(switch_::Switch *hold) { this->hold_switch_ = hold; }
@@ -46,12 +45,13 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   /// Invalidate outstanding work on the falling edge, even if re-enabled quickly.
   void stop_hold();
   /// Set a regen level once. The option index is 0..4 for 0..100 %.
-  void request_level(int level);
+  bool request_level(int level);
   bool paired() const { return this->stored_.approved; }
   bool pairing() const { return this->pairing_; }
   bool registering() const { return this->pairing_ && this->phase_ == Phase::TALKING; }
   bool approved_now() const { return this->registering() && this->session_.report().approved; }
   unsigned approval_seconds() const;
+  unsigned check_seconds(uint32_t now) const;
   bool waiting_for_approval() const { return this->approval_seconds() > 0; }
   bool busy() const { return this->phase_ != Phase::IDLE || this->requests_.pending() || this->pairing_; }
   bool setting() const {
@@ -61,7 +61,10 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
 
   // Used by the M5Stick package only. The callback checks live PMIC power
   // immediately before a write, including between the periodic power samples.
-  void set_power_check(bool (*check)(bool shutdown)) { this->power_check_ = check; }
+  void set_power_check(bool (*check)(bool shutdown), bool (*usb)() = nullptr) {
+    this->power_check_ = check;
+    this->usb_powered_ = usb;
+  }
   void usb_removed();
   void usb_returned();
   Restore restore() const { return this->restore_; }
@@ -96,6 +99,9 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   uint32_t interval_ms_() const;
   int selected_level_() const;
   bool holding_() const { return this->hold_switch_ != nullptr && this->hold_switch_->state; }
+  int hold_target_() const {
+    return this->holding_() && (!this->usb_powered_ || this->usb_powered_()) ? this->selected_level_() : -1;
+  }
 
   struct Name {
     uint16_t characteristic;
@@ -109,7 +115,6 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   ESPPreferenceObject preference_;
 
   sensor::Sensor *level_sensor_{nullptr};
-  sensor::Sensor *battery_sensor_{nullptr};
   text_sensor::TextSensor *status_sensor_{nullptr};
   select::Select *level_select_{nullptr};
   switch_::Switch *hold_switch_{nullptr};
@@ -134,6 +139,7 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   bool pairing_{false};
   Feedback feedback_{Feedback::NONE};
   bool (*power_check_)(bool){nullptr};
+  bool (*usb_powered_)(){nullptr};
   Restore restore_{Restore::INACTIVE};
   uint32_t shutdown_at_{0};
 };

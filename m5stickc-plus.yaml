@@ -184,6 +184,8 @@ esphome:
               ESP_LOGW("stick", "Motion sensor unavailable. Staying awake.");
             id(commander).set_power_check([](bool shutdown) {
               return id(supply).matches(id(bus_i2c), shutdown);
+            }, []() {
+              return id(supply).stable() && id(supply).usb();
             });
     - priority: -100
       then:
@@ -203,21 +205,29 @@ script:
           auto &keys = id(stick_keys);
           const auto now = millis();
           id(stick_motion).reset_timer(now);
-          const bool locked = id(commander).pairing() || id(commander).shutdown_active() || !id(supply).stable();
+          const bool locked = id(commander).pairing() || id(commander).shutdown_active() ||
+                              !id(supply).matches(id(bus_i2c), false);
           if (down) {
             keys.press(front, now, locked);
             return;
           }
           const float regen = id(regen_level).state;
-          const int current = std::isfinite(regen) ? int(regen / 25) : id(regen_choice).active_index().value_or(4);
+          const int target = id(regen_choice).active_index().value_or(99);
+          const int current = std::isfinite(regen) ? int(regen / 25) : target;
           const bool can_edit = id(commander).paired() &&
                                 id(commander).feedback() != commander_link::Feedback::PAIR_FAILED;
-          const int action = keys.release(front, now, locked, can_edit, current);
+          const int action = keys.release(front, now, locked, can_edit, current, target, id(hold_regen).state);
           if (action == Keys::PAIR)
             id(commander).pair();
           else if (action == Keys::CHECK)
             id(commander).check_now();
-          else if (action >= 0)
+          else if (action == Keys::HOLD_ON || action == Keys::HOLD_OFF) {
+            // Same switch, persistence and callbacks as Home Assistant.
+            if (action == Keys::HOLD_ON)
+              id(hold_regen).turn_on();
+            else
+              id(hold_regen).turn_off();
+          } else if (action >= 0)
             id(regen_choice).make_call().set_index(action).perform();
 
 interval:
@@ -250,13 +260,16 @@ interval:
           const bool led = link->waiting_for_approval() && (now / 400) % 2;
           led ? id(red_led).turn_on() : id(red_led).turn_off();
           const bool was_lit = keys.lit();
-          const bool lit = keys.update(now, unsigned(id(screen_timeout).state), locked, link->setting());
+          const int target = id(regen_choice).active_index().value_or(99);
+          const bool holding = id(hold_regen).state;
+          const bool lit = keys.update(now, unsigned(id(screen_timeout).state), locked || !power.stable(),
+                                       link->setting(), target, holding);
           // A temporary bus error must not leave the pairing prompt dark.
           static int backlight = -1;
           if (backlight != int(lit) && StickPower::light(bus, lit)) backlight = int(lit);
           if (lit) {
-            const auto frame = StickFrame::capture(*link, keys, now, id(regen_level).state, id(car_battery).state,
-                id(regen_choice).active_index().value_or(4), id(hold_regen).state, power.usb(), motion.remaining(now));
+            const auto frame = StickFrame::capture(*link, keys, now, id(regen_level).state, target,
+                                                   holding, power.usb(), motion.remaining(now));
             if (!was_lit || !(frame == id(screen_frame))) {
               id(screen_frame) = frame;
               id(m5_display).update();

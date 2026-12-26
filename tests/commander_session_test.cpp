@@ -54,7 +54,7 @@ class FakeCommander : public Transport {
   std::vector<int> actions;
   std::string phone_id;
   std::vector<Bytes> replies, pushes;
-  bool no_battery{false}, late_battery{false};
+  bool unrelated_push{false}, reply_first{false};
   RequestQueue *requests{nullptr};
   int hold_level{-1};
 
@@ -133,7 +133,7 @@ class FakeCommander : public Transport {
       status = approved ? 0 : 4;
     } else if (type == 124) {
       CHECK(approved && pb_get_b(in.data(), in.size(), 135, &b, &bn) && pb_get_b(b, bn, 13, &v, &vn));
-      CHECK((Bytes(v, v + vn) == Bytes{67, 111}));
+      CHECK(Bytes(v, v + vn) == Bytes{67});
     } else if (type == 48) {
       CHECK((in == Bytes{0x08, 0x30, 0xda, 0x03, 0x00}));  // the request the iPhone app sends
       push();
@@ -157,17 +157,15 @@ class FakeCommander : public Transport {
     Bytes out = r.done();
     sec1_crypt(&cipher, out.data(), out.size());
     replies.push_back(out);
-    if (type == 28 && status == 0 && obeys)
-      push();
+    if (type == 28 && status == 0)
+      push(obeys);
   }
 
-  void push() {
-    Message d;
-    if (!no_battery && !late_battery)
-      d.u(111, 73);
-    if (!no_regen)
-      d.u(67, regen);
-    pushes.push_back(Message().u(1, 16).b(25, d.done()).done());
+  void push(bool updated = true) {
+    if (unrelated_push)
+      pushes.push_back(Message().u(1, 16).b(25, Message().u(111, 73).done()).done());
+    if (updated && !no_regen)
+      pushes.push_back(Message().u(1, 16).b(25, Message().u(67, regen).done()).done());
   }
 };
 
@@ -188,7 +186,7 @@ static uint32_t run(Session &session, FakeCommander &car, const Job &job, uint32
     }
     if (press_at && now - begin >= press_at)
       car.press_scroll_wheel();
-    if (!car.pushes.empty()) {
+    if (!car.pushes.empty() && (!car.reply_first || car.replies.empty())) {
       const Bytes p = car.pushes.front();
       car.pushes.erase(car.pushes.begin());
       session.on_push(p.data(), p.size(), now);
@@ -196,10 +194,6 @@ static uint32_t run(Session &session, FakeCommander &car, const Job &job, uint32
       const Bytes r = car.replies.front();
       car.replies.erase(car.replies.begin());
       session.on_reply(r.data(), r.size(), now);
-    } else if (car.late_battery && session.report().battery < 0) {
-      // Separate push after the refresh or action reply and the regen sample.
-      const Bytes p = Message().u(1, 16).b(25, Message().u(111, 73).done()).done();
-      session.on_push(p.data(), p.size(), now);
     }
     now += 50;
     session.tick(now);
@@ -208,6 +202,17 @@ static uint32_t run(Session &session, FakeCommander &car, const Job &job, uint32
 }
 
 int main() {
+  // LCD countdown follows the later deadline, even when millis() wraps.
+  CHECK(seconds_to_check(100, 60100, 3100) == 60);
+  CHECK(seconds_to_check(59099, 60100, 3100) == 2);
+  CHECK(seconds_to_check(60099, 60100, 3100) == 1);
+  CHECK(seconds_to_check(60100, 60100, 3100) == 0);
+  CHECK(seconds_to_check(60101, 60100, 3100) == 0);
+  CHECK(seconds_to_check(5000, 4000, 8000) == 3);
+  CHECK(seconds_to_check(UINT32_MAX - 100, 900, UINT32_MAX) == 2);
+  CHECK(seconds_to_check(200, 900, UINT32_MAX) == 1);
+  CHECK(seconds_to_check(900, 900, UINT32_MAX) == 0);
+
   std::ifstream file("tests/golden_handshake.json");
   std::stringstream text;
   text << file.rdbuf();
@@ -299,31 +304,30 @@ int main() {
       CHECK(s.result() == Result::CANCELLED && requests.pending() && car.actions.empty());
     }
     for (int level : {-1, 2, 4}) {  // read only, set, already at target
-      for (bool late : {true, false}) {
+      for (bool reply_first : {true, false}) {
         FakeCommander car;
-        car.late_battery = late;
-        car.no_battery = !late;
+        car.reply_first = reply_first;
+        car.unrelated_push = reply_first;
         Session s(&car);
         const uint32_t took = run(s, car, Job{false, level, level >= 0});
         CHECK(s.result() == Result::OK && s.report().regen_raw == (level == 2 ? 100 : 200));
-        CHECK(s.report().battery == (late ? 73 : -1));
         CHECK(s.report().action_confirmed == (level == 2));
         CHECK(car.actions.size() == (level == 2 ? 1u : 0u));
-        CHECK(took < 5000 && (late || took >= 4000));
+        CHECK(took < 1000);  // Regen alone completes both reading and verification.
       }
     }
-    {  // Invalid regen cannot yield an OK read or discard a good battery.
+    {  // Invalid regen cannot yield an OK read.
       FakeCommander car;
       car.regen = 201;
       Session s(&car);
       run(s, car, Job{});
-      CHECK(s.result() == Result::NO_DATA && s.report().regen_raw == -1 && s.report().battery == 73);
+      CHECK(s.result() == Result::NO_DATA && s.report().regen_raw == -1);
     }
     {  // read only
       FakeCommander car;
       Session s(&car);
       run(s, car, Job{});
-      CHECK(s.result() == Result::OK && s.report().regen_raw == 200 && s.report().battery == 73);
+      CHECK(s.result() == Result::OK && s.report().regen_raw == 200);
       CHECK(car.phone_id == PHONE && car.actions.empty() && s.report().approved);
     }
     for (int level = 0; level < LEVEL_COUNT; level++) {  // set, one action each
@@ -344,8 +348,9 @@ int main() {
     {  // accepted without effect: sent once, reported as unconfirmed
       FakeCommander car;
       car.obeys = false;
+      car.unrelated_push = car.reply_first = true;
       Session s(&car);
-      run(s, car, Job{false, 2, false});
+      CHECK(run(s, car, Job{false, 2, false}) >= 4000);
       CHECK(s.result() == Result::OK && s.report().action_sent && !s.report().action_confirmed);
       CHECK(s.report().regen_raw == -1);
       CHECK(car.actions.size() == 1);
@@ -362,12 +367,13 @@ int main() {
       run(t, lost, Job{false, 2, false});
       CHECK(t.result() == Result::PROTOCOL_ERROR && t.report().action_sent && lost.actions.size() == 1);
     }
-    {  // regen missing: hold never acts blind, an explicit choice does
+    {  // Unsolicited fields cannot trigger Hold or confirm a manual change.
       FakeCommander car;
       car.no_regen = true;
+      car.unrelated_push = car.reply_first = true;
       Session s(&car);
-      run(s, car, Job{false, 2, false});
-      CHECK(s.result() == Result::NO_DATA && car.actions.empty() && s.report().battery == 73);
+      CHECK(run(s, car, Job{false, 2, false}) >= 4000);
+      CHECK(s.result() == Result::NO_DATA && car.actions.empty() && s.report().regen_raw == -1);
       run(s, car, Job{false, 2, true});
       CHECK(s.result() == Result::OK && car.actions.size() == 1 && !s.report().action_confirmed);
     }
@@ -378,14 +384,13 @@ int main() {
       run(s, car, Job{false, 2, false});
       CHECK(s.result() == Result::NO_DATA && car.actions.empty());
     }
-    {  // A missing battery reading must not consume the last seconds of shutdown.
+    {  // Finish promptly on verified USB reset, still time out if the setting did not change.
       FakeCommander car;
-      car.no_battery = true;
       car.regen = 50;
       Session s(&car);
       const Job restore{false, 4, true, 0, true};
       CHECK(run(s, car, restore) < 1000 && s.report().action_confirmed && car.actions.size() == 1);
-      CHECK(car.actions[0] == 14 && s.report().battery == -1);
+      CHECK(car.actions[0] == 14);
       CHECK(run(s, car, restore) < 1000 && !s.report().action_sent && car.actions.size() == 1);
       CHECK(level_from_raw(s.report().regen_raw) == 4 && s.result() == Result::OK);
       car.regen = 100;

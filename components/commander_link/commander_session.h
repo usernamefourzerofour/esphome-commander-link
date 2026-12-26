@@ -20,6 +20,13 @@ int level_from_raw(int raw);
 inline int level_percent(int level) { return level * 25; }
 /// Milliseconds until `due`, negative once passed. Safe across millis() wrap.
 inline int32_t until(uint32_t due, uint32_t now) { return static_cast<int32_t>(due - now); }
+/// Round up until both the polling interval and any retry delay have elapsed.
+inline unsigned seconds_to_check(uint32_t now, uint32_t poll_at, uint32_t retry_at) {
+  const auto poll = until(poll_at, now);
+  const auto retry = until(retry_at, now);
+  const auto left = poll > retry ? poll : retry;
+  return left > 0 ? (unsigned(left) + 999) / 1000 : 0;
+}
 /// Formats 16 random bytes as the lowercase UUID in braces that identifies a phone.
 void format_phone_id(const uint8_t random[16], char out[PHONE_ID_LEN + 1]);
 
@@ -73,7 +80,6 @@ enum class Result : uint8_t {
 
 struct Report {
   int regen_raw{-1};
-  int battery{-1};
   bool approved{false};
   bool action_sent{false};
   bool action_confirmed{false};
