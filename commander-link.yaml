@@ -1,0 +1,105 @@
+# Commander Link for ESPHome (package, any ESP32 with Bluetooth).
+# Add it to the YAML from ESPHome Device Builder, see README.md.
+
+esphome:
+  min_version: 2026.11.0
+  project:
+    name: usernamefourzerofour.commander-link
+    version: "0.1.0"
+
+# Keep working in the car, away from Wi-Fi and Home Assistant.
+wifi:
+  reboot_timeout: 0s
+api:
+  reboot_timeout: 0s
+
+external_components:
+  - source: github://usernamefourzerofour/esphome-commander-link@main
+    components: [commander_link]
+    refresh: always
+
+esp32_ble_tracker:
+
+commander_link:
+  id: commander
+  level_sensor: regen_level
+  battery_sensor: car_battery
+  status_sensor: commander_status
+  level_select: regen_choice
+  hold_switch: hold_regen
+  interval_number: check_interval
+
+sensor:
+  - platform: template
+    id: regen_level
+    name: Regen level
+    icon: mdi:car-brake-retarder
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: car_battery
+    name: Car battery
+    device_class: battery
+    state_class: measurement
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: never
+
+text_sensor:
+  - platform: template
+    id: commander_status
+    name: Status
+    icon: mdi:bluetooth-connect
+    entity_category: diagnostic
+    update_interval: never
+
+select:
+  - platform: template
+    id: regen_choice
+    name: Set regen
+    icon: mdi:car-brake-retarder
+    # The order is the level index used by the component.
+    options: ["0 %", "25 %", "50 %", "75 %", "100 %"]
+    initial_option: "100 %"
+    restore_value: true
+    optimistic: true
+    set_action:
+      - lambda: id(commander).request_level(id(regen_choice).index_of(x.c_str()).value_or(99));
+
+switch:
+  - platform: template
+    id: hold_regen
+    name: Hold regen
+    icon: mdi:lock-check
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: id(commander).check_now();
+
+number:
+  - platform: template
+    id: check_interval
+    name: Check interval
+    icon: mdi:timer-refresh-outline
+    entity_category: config
+    unit_of_measurement: s
+    min_value: 15
+    max_value: 3600
+    step: 15
+    initial_value: 60
+    restore_value: true
+    optimistic: true
+
+button:
+  - platform: template
+    name: Pair with Commander
+    icon: mdi:link-variant
+    entity_category: config
+    on_press:
+      - lambda: id(commander).pair();
+  - platform: template
+    name: Check now
+    icon: mdi:refresh
+    on_press:
+      - lambda: id(commander).check_now();

@@ -1,0 +1,97 @@
+# Commander Link on an M5StickC Plus. Includes commander-link.yaml and adds:
+#   - front button: short press = check now, hold 3 seconds = pair
+#   - red LED blinks while the Commander waits for the double press in the car
+#   - power off 30 seconds after USB power disappears (it starts again with USB)
+# The screen stays off.
+
+packages:
+  link: !include commander-link.yaml
+
+i2c:
+  id: bus_i2c
+  sda: GPIO21
+  scl: GPIO22
+  scan: false
+
+output:
+  - platform: gpio
+    id: red_led
+    pin:
+      number: GPIO10
+      inverted: true
+
+binary_sensor:
+  - platform: gpio
+    id: front_button
+    internal: true
+    pin:
+      number: GPIO37
+      inverted: true
+    filters:
+      - delayed_on_off: 20ms
+    on_click:
+      - min_length: 50ms
+        max_length: 1000ms
+        then:
+          - lambda: id(commander).check_now();
+      - min_length: 3s
+        max_length: 20s
+        then:
+          - lambda: id(commander).pair();
+  - platform: template
+    id: usb_power
+    name: USB power
+    device_class: power
+    entity_category: diagnostic
+
+globals:
+  - id: usb_seen
+    type: bool
+    initial_value: "false"
+  - id: usb_lost_seconds
+    type: int
+    initial_value: "0"
+
+esphome:
+  on_boot:
+    - priority: 700
+      then:
+        # AXP192 power chip: switch off the unused screen (LDO2 and LDO3).
+        - lambda: |-
+            const uint8_t reg = 0x12;
+            uint8_t outputs = 0;
+            if (id(bus_i2c)->write_readv(0x34, &reg, 1, &outputs, 1) != i2c::ERROR_OK) return;
+            const uint8_t data[2] = {reg, static_cast<uint8_t>(outputs & ~0x0C)};
+            id(bus_i2c)->write(0x34, data, 2);
+
+interval:
+  - interval: 400ms
+    then:
+      - lambda: |-
+          static bool on = false;
+          on = id(commander).waiting_for_approval() && !on;
+          on ? id(red_led).turn_on() : id(red_led).turn_off();
+  - interval: 1s
+    then:
+      - lambda: |-
+          // AXP192 register 0x00: bit 7 = ACIN present, bit 5 = VBUS present.
+          const uint8_t reg = 0x00;
+          uint8_t power = 0;
+          if (id(bus_i2c)->write_readv(0x34, &reg, 1, &power, 1) != i2c::ERROR_OK) return;
+          const bool usb = (power & 0xA0) != 0;
+          id(usb_power).publish_state(usb);
+          if (usb) {
+            id(usb_seen) = true;
+            id(usb_lost_seconds) = 0;
+            return;
+          }
+          // Only after USB has been seen, so a start on battery stays on.
+          if (!id(usb_seen) || ++id(usb_lost_seconds) < 30) return;
+          const uint8_t off_reg = 0x32;
+          uint8_t value = 0;
+          if (id(bus_i2c)->write_readv(0x34, &off_reg, 1, &value, 1) != i2c::ERROR_OK) return;
+          ESP_LOGW("commander_link", "USB power gone, powering off");
+          App.run_safe_shutdown_hooks();
+          global_preferences->sync();
+          const uint8_t data[2] = {off_reg, static_cast<uint8_t>(value | 0x80)};
+          if (id(bus_i2c)->write(0x34, data, 2) != i2c::ERROR_OK) App.reboot();

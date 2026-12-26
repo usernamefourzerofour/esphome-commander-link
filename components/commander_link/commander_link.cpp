@@ -1,0 +1,420 @@
+#include "commander_link.h"
+
+#ifdef USE_ESP32
+
+#include <cinttypes>
+#include <cmath>
+#include <cstring>
+
+#include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/log.h"
+
+namespace esphome::commander_link {
+
+static const char *const TAG = "commander_link";
+
+using esp32_ble_tracker::ClientState;
+using esp32_ble_tracker::ESPBTUUID;
+
+static const char *const SERVICE_UUID = "5857a678-87c6-11eb-8dcd-0242ac130003";
+static constexpr uint16_t NAME_DESCRIPTOR = 0x2901;
+
+static constexpr uint32_t SEARCH_TIMEOUT = 15000;
+static constexpr uint32_t CONNECT_TIMEOUT = 20000;
+static constexpr uint32_t PAIRING_SEARCH = 120000;
+static constexpr uint32_t REQUEST_LIFETIME = 60000;
+static constexpr uint32_t RETRY_DELAY = 3000;
+static constexpr uint32_t REFUSED_DELAY = 10 * 60 * 1000;
+static constexpr uint8_t MISSES_BEFORE_UNKNOWN = 3;
+
+void CommanderLink::setup() {
+  BLEClientBase::setup();
+  this->preference_ = global_preferences->make_preference<Stored>(fnv1_hash("commander_link.v1"), true);
+  if (!this->preference_.load(&this->stored_)) {
+    // A stable identity of our own. The Commander remembers it once approved.
+    this->stored_ = {};
+    random_bytes(this->stored_.phone, sizeof(this->stored_.phone));
+    this->save_();
+  }
+  this->next_check_ = this->next_attempt_ = millis() + 5000;
+  this->publish_status_(this->stored_.approved ? "Starting" : "Not paired");
+}
+
+void CommanderLink::dump_config() {
+  ESP_LOGCONFIG(TAG, "Commander link:\n  Paired: %s", YESNO(this->stored_.approved));
+}
+
+void CommanderLink::save_() {
+  this->preference_.save(&this->stored_);
+  global_preferences->sync();
+}
+
+void CommanderLink::publish_status_(const char *status) {
+  if (this->status_ == status)
+    return;
+  this->status_ = status;
+  ESP_LOGI(TAG, "%s", status);
+  if (this->status_sensor_ != nullptr)
+    this->status_sensor_->publish_state(this->status_);
+}
+
+uint32_t CommanderLink::interval_ms_() const {
+  float seconds = this->interval_number_ != nullptr ? this->interval_number_->state : 60.0f;
+  if (!std::isfinite(seconds) || seconds < 15.0f)
+    seconds = 60.0f;
+  return static_cast<uint32_t>(seconds * 1000.0f);
+}
+
+int CommanderLink::selected_level_() const {
+  if (this->level_select_ == nullptr)
+    return -1;
+  auto index = this->level_select_->active_index();
+  return index.has_value() && *index < LEVEL_COUNT ? static_cast<int>(*index) : -1;
+}
+
+void CommanderLink::pair() {
+  const uint32_t now = millis();
+  this->pairing_ = true;
+  this->pairing_deadline_ = now + PAIRING_SEARCH;
+  this->next_attempt_ = now;
+  this->publish_status_("Looking for the Commander");
+}
+
+void CommanderLink::check_now() { this->next_check_ = this->next_attempt_ = millis(); }
+
+void CommanderLink::request_level(int level) {
+  if (level < 0 || level >= LEVEL_COUNT)
+    return;
+  if (!this->stored_.approved) {
+    this->publish_status_("Not paired");
+    return;
+  }
+  this->requested_level_ = level;
+  this->request_deadline_ = millis() + REQUEST_LIFETIME;
+  this->next_attempt_ = millis();
+}
+
+void CommanderLink::plan_(uint32_t now) {
+  if (this->requested_level_ >= 0 && until(this->request_deadline_, now) <= 0) {
+    // Never surprise the driver with an old request.
+    this->requested_level_ = -1;
+    this->publish_status_("Regen not set: Commander not reached");
+  }
+  if (this->pairing_ && until(this->pairing_deadline_, now) <= 0) {
+    this->pairing_ = false;
+    this->publish_status_("Pairing stopped: could not reach the Commander");
+  }
+  if (until(this->next_attempt_, now) > 0)
+    return;
+  if (this->pairing_ ||
+      (this->stored_.approved && (this->requested_level_ >= 0 || until(this->next_check_, now) <= 0)))
+    this->search_(now);
+}
+
+void CommanderLink::search_(uint32_t now) {
+  this->phase_ = Phase::SEARCHING;
+  this->phase_deadline_ = now + SEARCH_TIMEOUT;
+}
+
+void CommanderLink::close_(uint32_t now) {
+  this->session_.reset();
+  this->next_check_ = now + this->interval_ms_();
+  this->next_attempt_ = now + RETRY_DELAY;
+  this->phase_ = Phase::CLOSING;
+  if (this->state() != ClientState::IDLE && this->state() != ClientState::DISCONNECTING)
+    this->disconnect();
+}
+
+void CommanderLink::fail_(const char *status, uint32_t now) {
+  if (!this->pairing_)
+    this->publish_status_(status);
+  if (this->misses_ < MISSES_BEFORE_UNKNOWN && ++this->misses_ == MISSES_BEFORE_UNKNOWN) {
+    // Do not keep showing an old reading as if it were current.
+    if (this->level_sensor_ != nullptr)
+      this->level_sensor_->publish_state(NAN);
+    if (this->battery_sensor_ != nullptr)
+      this->battery_sensor_->publish_state(NAN);
+  }
+  this->close_(now);
+}
+
+void CommanderLink::loop() {
+  // The base class stops the loop when idle, but the timers here must run on.
+  if (this->state() != ClientState::IDLE)
+    BLEClientBase::loop();
+
+  const uint32_t now = millis();
+  switch (this->phase_) {
+    case Phase::IDLE:
+      if (this->state() == ClientState::IDLE)
+        this->plan_(now);
+      break;
+    case Phase::SEARCHING:
+      if (until(this->phase_deadline_, now) <= 0)
+        this->fail_("Commander asleep, out of range or used by another app", now);
+      break;
+    case Phase::CONNECTING:
+    case Phase::NAMING:
+    case Phase::SUBSCRIBING:
+      if (this->state() == ClientState::IDLE || this->state() == ClientState::DISCONNECTING ||
+          until(this->phase_deadline_, now) <= 0)
+        this->fail_("Could not connect to the Commander", now);
+      break;
+    case Phase::TALKING:
+      if (this->state() != ClientState::ESTABLISHED && this->session_.result() == Result::RUNNING) {
+        // An action that went out before the link dropped must not be repeated.
+        if (this->session_.report().action_sent) {
+          this->requested_level_ = -1;
+          this->hold_.note(false, now);
+        }
+        this->fail_("Connection lost", now);
+        break;
+      }
+      this->session_.tick(now);
+      if (this->session_.waiting_for_approval())
+        this->publish_status_("Double-press the right scroll wheel in the car");
+      if (this->session_.result() != Result::RUNNING)
+        this->session_finished_(now);
+      break;
+    case Phase::CLOSING:
+      if (this->state() == ClientState::IDLE)
+        this->phase_ = Phase::IDLE;
+      break;
+  }
+}
+
+bool CommanderLink::parse_device(const esp32_ble_tracker::ESPBTDevice &device) {
+  if (this->phase_ != Phase::SEARCHING || this->state() != ClientState::IDLE || this->gattc_if_ == ESP_GATT_IF_NONE)
+    return false;
+  const uint64_t address = device.address_uint64();
+  const uint64_t wanted = this->fixed_address_ != 0 ? this->fixed_address_ : this->pairing_ ? 0 : this->stored_.address;
+  if (wanted != 0) {
+    if (address != wanted)
+      return false;
+  } else {
+    const auto service = ESPBTUUID::from_raw(SERVICE_UUID);
+    bool found = false;
+    for (const auto &uuid : device.get_service_uuids())
+      found |= uuid == service;
+    if (!found)
+      return false;
+  }
+  this->phase_ = Phase::CONNECTING;
+  this->phase_deadline_ = millis() + CONNECT_TIMEOUT;
+  this->set_address(address);
+  this->remote_addr_type_ = device.get_address_type();
+  this->set_state(ClientState::DISCOVERED);
+  return true;
+}
+
+bool CommanderLink::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
+                                        esp_ble_gattc_cb_param_t *param) {
+  if (!BLEClientBase::gattc_event_handler(event, gattc_if, param))
+    return false;
+  const uint32_t now = millis();
+  switch (event) {
+    case ESP_GATTC_SEARCH_CMPL_EVT:
+      if (this->phase_ == Phase::CONNECTING)
+        this->read_names_();
+      break;
+    case ESP_GATTC_READ_DESCR_EVT:
+      if (this->phase_ == Phase::NAMING && this->name_index_ < this->names_.size() &&
+          param->read.handle == this->names_[this->name_index_].descriptor) {
+        if (param->read.status == ESP_GATT_OK)
+          this->name_received_(param->read.value, param->read.value_len);
+        this->name_index_++;
+        this->read_next_name_();
+      }
+      break;
+    case ESP_GATTC_WRITE_DESCR_EVT:
+      // The base class turned notifications on for the push characteristic.
+      if (this->phase_ == Phase::SUBSCRIBING) {
+        if (param->write.status == ESP_GATT_OK) {
+          this->start_session_();
+        } else {
+          this->fail_("Could not connect to the Commander", now);
+        }
+      }
+      break;
+    case ESP_GATTC_WRITE_CHAR_EVT:
+      if (this->phase_ == Phase::TALKING && param->write.handle == this->reading_handle_) {
+        // Every reply is fetched by reading the characteristic just written.
+        if (param->write.status != ESP_GATT_OK ||
+            esp_ble_gattc_read_char(this->gattc_if_, this->conn_id_, this->reading_handle_, ESP_GATT_AUTH_REQ_NONE) !=
+                ESP_OK)
+          ESP_LOGW(TAG, "Write failed, status %d", param->write.status);  // the session times out
+      }
+      break;
+    case ESP_GATTC_READ_CHAR_EVT:
+      if (this->phase_ == Phase::TALKING && param->read.handle == this->reading_handle_) {
+        if (param->read.status == ESP_GATT_OK) {
+          this->session_.on_reply(param->read.value, param->read.value_len, now);
+        } else {
+          ESP_LOGW(TAG, "Read failed, status %d", param->read.status);
+        }
+      }
+      break;
+    case ESP_GATTC_NOTIFY_EVT:
+      if (this->phase_ == Phase::TALKING && param->notify.handle == this->push_handle_)
+        this->session_.on_push(param->notify.value, param->notify.value_len, now);
+      break;
+    default:
+      break;
+  }
+  return true;
+}
+
+// The Commander names its characteristics in their user descriptions. The
+// UUIDs alone do not say which one is which, so read the names first.
+void CommanderLink::read_names_() {
+  this->names_.clear();
+  this->name_index_ = 0;
+  this->session_handle_ = this->api_handle_ = this->push_handle_ = 0;
+  this->phase_ = Phase::NAMING;
+  auto *service = this->get_service(ESPBTUUID::from_raw(SERVICE_UUID));
+  if (service != nullptr) {
+    if (!service->parsed)
+      service->parse_characteristics();
+    const esp_bt_uuid_t name_uuid = ESPBTUUID::from_uint16(NAME_DESCRIPTOR).get_uuid();
+    for (auto *characteristic : service->characteristics) {
+      esp_gattc_descr_elem_t descriptor;
+      uint16_t count = 1;
+      if (esp_ble_gattc_get_descr_by_char_handle(this->gattc_if_, this->conn_id_, characteristic->handle, name_uuid,
+                                                 &descriptor, &count) == ESP_GATT_OK &&
+          count > 0)
+        this->names_.push_back({characteristic->handle, descriptor.handle});
+    }
+  }
+  this->read_next_name_();
+}
+
+void CommanderLink::read_next_name_() {
+  while (this->name_index_ < this->names_.size()) {
+    if (esp_ble_gattc_read_char_descr(this->gattc_if_, this->conn_id_, this->names_[this->name_index_].descriptor,
+                                      ESP_GATT_AUTH_REQ_NONE) == ESP_OK)
+      return;
+    this->name_index_++;
+  }
+  if (this->session_handle_ == 0 || this->api_handle_ == 0 || this->push_handle_ == 0) {
+    this->fail_("Unknown Commander firmware", millis());
+    return;
+  }
+  this->phase_ = Phase::SUBSCRIBING;
+  if (this->register_for_notify(this->push_handle_) != ESP_OK)
+    this->fail_("Could not connect to the Commander", millis());
+}
+
+void CommanderLink::name_received_(const uint8_t *value, size_t len) {
+  while (len > 0 && value[len - 1] == 0)
+    len--;
+  const std::string name(reinterpret_cast<const char *>(value), len);
+  const uint16_t handle = this->names_[this->name_index_].characteristic;
+  ESP_LOGD(TAG, "Endpoint %s: 0x%04x", name.c_str(), handle);
+  if (name == "prov-session") {
+    this->session_handle_ = handle;
+  } else if (name == "enhapi") {
+    this->api_handle_ = handle;
+  } else if (name == "push-enhapi") {
+    this->push_handle_ = handle;
+  }
+}
+
+void CommanderLink::start_session_() {
+  const uint32_t now = millis();
+  // Decide now, not when the search began, so the latest choice counts.
+  this->job_ = {};
+  if (this->pairing_) {
+    this->job_.pairing = true;
+  } else if (this->requested_level_ >= 0) {
+    this->job_.level = this->requested_level_;
+    this->job_.even_if_unknown = true;
+  } else if (this->holding_()) {
+    const int level = this->selected_level_();
+    if (level >= 0 && this->hold_.may_send(level, now))
+      this->job_.level = level;
+  }
+  uint8_t secret[32];
+  char phone[PHONE_ID_LEN + 1];
+  random_bytes(secret, sizeof(secret));
+  format_phone_id(this->stored_.phone, phone);
+  this->phase_ = Phase::TALKING;
+  this->session_.start(this->job_, phone, secret, now);
+  memset(secret, 0, sizeof(secret));
+}
+
+bool CommanderLink::exchange(Endpoint endpoint, const uint8_t *data, size_t len) {
+  this->reading_handle_ = endpoint == Endpoint::SESSION ? this->session_handle_ : this->api_handle_;
+  // The stack copies the data before returning.
+  return esp_ble_gattc_write_char(this->gattc_if_, this->conn_id_, this->reading_handle_, len,
+                                  const_cast<uint8_t *>(data), ESP_GATT_WRITE_TYPE_RSP,
+                                  ESP_GATT_AUTH_REQ_NONE) == ESP_OK;
+}
+
+void CommanderLink::session_finished_(uint32_t now) {
+  const Report report = this->session_.report();
+  const Result result = this->session_.result();
+  const bool was_pairing = this->job_.pairing;
+  const bool was_request = this->job_.level >= 0 && this->job_.even_if_unknown;
+
+  if (report.approved && was_pairing) {
+    this->stored_.approved = 1;
+    this->stored_.address = this->address_;
+    this->save_();
+    this->pairing_ = false;
+  }
+  if (report.action_sent && !was_request)
+    this->hold_.note(report.action_confirmed, now);
+  // One send per request, whatever came back. Keep a newer choice made meanwhile.
+  if (was_request && (report.action_sent || result == Result::OK) && this->requested_level_ == this->job_.level)
+    this->requested_level_ = -1;
+
+  const int level = level_from_raw(report.regen_raw);
+  if (level >= 0 && this->level_sensor_ != nullptr)
+    this->level_sensor_->publish_state(level_percent(level));
+  if (report.battery >= 0 && this->battery_sensor_ != nullptr)
+    this->battery_sensor_->publish_state(report.battery);
+  ESP_LOGD(TAG, "Regen raw %d, battery %d, action sent %s, confirmed %s", report.regen_raw, report.battery,
+           YESNO(report.action_sent), YESNO(report.action_confirmed));
+
+  switch (result) {
+    case Result::OK:
+      this->misses_ = 0;
+      if (report.action_confirmed) {
+        this->publish_status_("Regen set");
+      } else if (report.action_sent) {
+        this->publish_status_("Regen sent, but the car did not confirm it");
+      } else {
+        this->publish_status_(was_pairing ? "Paired" : "OK");
+      }
+      this->close_(now);
+      break;
+    case Result::NOT_APPROVED:
+      this->pairing_ = false;
+      this->requested_level_ = -1;
+      this->fail_("Not approved: start pairing again", now);
+      this->next_check_ = now + REFUSED_DELAY;
+      break;
+    case Result::NO_DATA:
+      if (was_pairing && report.approved) {
+        this->publish_status_("Paired, but no regen reading yet");
+        this->close_(now);
+      } else {
+        this->fail_("Connected, but no regen reading (is the car awake?)", now);
+      }
+      break;
+    case Result::ACTION_REJECTED:
+      this->fail_("The Commander refused the regen action", now);
+      break;
+    case Result::HANDSHAKE_FAILED:
+      this->fail_("Secure connection failed", now);
+      break;
+    default:
+      this->fail_("Unexpected answer from the Commander", now);
+      break;
+  }
+}
+
+}  // namespace esphome::commander_link
+
+#endif  // USE_ESP32
