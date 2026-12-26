@@ -23,6 +23,8 @@ static constexpr uint16_t NAME_DESCRIPTOR = 0x2901;
 static constexpr uint32_t SEARCH_TIMEOUT = 15000;
 static constexpr uint32_t CONNECT_TIMEOUT = 20000;
 static constexpr uint32_t PAIRING_SEARCH = 120000;
+static constexpr uint32_t SHUTDOWN_DELAY = 30000;
+static constexpr int32_t LAST_WRITE_MARGIN = 3000;
 static constexpr uint32_t RETRY_DELAY = 3000;
 static constexpr uint32_t REFUSED_DELAY = 10 * 60 * 1000;
 static constexpr uint8_t MISSES_BEFORE_UNKNOWN = 3;
@@ -75,6 +77,57 @@ int CommanderLink::selected_level_() const {
   return index.has_value() && *index < LEVEL_COUNT ? static_cast<int>(*index) : -1;
 }
 
+unsigned CommanderLink::approval_seconds() const {
+  return this->pairing_ ? this->session_.approval_seconds(millis()) : 0;
+}
+
+unsigned CommanderLink::shutdown_seconds() const {
+  const auto left = until(this->shutdown_at_, millis());
+  return this->shutdown_active() && left > 0 ? (left + 999) / 1000 : 0;
+}
+
+void CommanderLink::restore_result_(Restore result) {
+  this->restore_ = result;
+  switch (result) {
+    case Restore::WAITING: this->publish_status_("USB removed: restoring 100% regen"); break;
+    case Restore::SENT: this->publish_status_("USB removed: checking 100% regen"); break;
+    case Restore::VERIFIED: this->publish_status_("USB removed: 100% regen confirmed"); break;
+    case Restore::UNCONFIRMED: this->publish_status_("USB removed: 100% regen not confirmed"); break;
+    case Restore::SKIPPED: this->publish_status_("USB removed: no reset during pairing or without approval"); break;
+    case Restore::FAILED: this->publish_status_("USB removed: could not restore 100% regen"); break;
+    case Restore::INACTIVE: break;
+  }
+}
+
+void CommanderLink::usb_removed() {
+  if (this->shutdown_active())
+    return;
+  const auto now = millis();
+  const bool allowed = this->paired() && !this->pairing_;
+  this->shutdown_at_ = now + SHUTDOWN_DELAY;
+  this->pairing_ = false;
+  this->disarm_();
+  // Start a fresh read on the approved device. Never reuse a pre-unplug
+  // reading, the address discovered by pairing or a partially completed job.
+  if (this->phase_ != Phase::IDLE && this->phase_ != Phase::CLOSING)
+    this->close_(now);
+  this->next_attempt_ = now;
+  this->restore_result_(allowed ? Restore::WAITING : Restore::SKIPPED);
+}
+
+void CommanderLink::usb_returned() {
+  if (!this->shutdown_active())
+    return;
+  const auto now = millis();
+  if (this->phase_ != Phase::IDLE && this->phase_ != Phase::CLOSING)
+    this->close_(now);
+  this->disarm_();
+  this->restore_ = Restore::INACTIVE;
+  this->feedback_ = Feedback::NONE;
+  this->publish_status_(this->paired() ? "USB restored: checking regen" : "Not paired");
+  this->next_check_ = this->next_attempt_ = now;
+}
+
 void CommanderLink::stop_hold() {
   this->requests_.cancel();
   this->hold_.reset();
@@ -89,7 +142,10 @@ void CommanderLink::disarm_() {
 }
 
 void CommanderLink::pair() {
+  if (this->shutdown_active())
+    return;
   const uint32_t now = millis();
+  this->feedback_ = Feedback::NONE;
   this->pairing_ = true;
   this->disarm_();
   if (this->phase_ != Phase::IDLE && this->phase_ != Phase::CLOSING)
@@ -103,7 +159,7 @@ void CommanderLink::pair() {
 void CommanderLink::check_now() {
   // The Hold switch also invokes this method on enable. Never let a change
   // during pairing be restored later on either Commander.
-  if (this->pairing_) {
+  if (this->pairing_ || this->shutdown_active()) {
     this->disarm_();
     return;
   }
@@ -111,7 +167,7 @@ void CommanderLink::check_now() {
 }
 
 void CommanderLink::request_level(int level) {
-  if (this->pairing_ || level < 0 || level >= LEVEL_COUNT)
+  if (this->pairing_ || this->shutdown_active() || level < 0 || level >= LEVEL_COUNT)
     return;
   if (!this->stored_.approved) {
     this->publish_status_("Not paired");
@@ -123,11 +179,19 @@ void CommanderLink::request_level(int level) {
 }
 
 void CommanderLink::plan_(uint32_t now) {
-  if (this->requests_.expire(now))
+  if (this->shutdown_active()) {
+    if (this->restore_ == Restore::WAITING && until(this->next_attempt_, now) <= 0)
+      this->search_(now);
+    return;
+  }
+  if (this->requests_.expire(now)) {
+    this->feedback_ = Feedback::UNREACHABLE;
     this->publish_status_("Regen not set: Commander not reached");
+  }
   if (this->pairing_ && until(this->pairing_deadline_, now) <= 0) {
     this->disarm_();
     this->pairing_ = false;
+    this->feedback_ = Feedback::PAIR_FAILED;
     this->publish_status_("Pairing stopped: could not reach the Commander");
   }
   if (until(this->next_attempt_, now) > 0)
@@ -160,8 +224,14 @@ void CommanderLink::publish_readings_(const Report &report) {
 }
 
 void CommanderLink::fail_(const char *status, uint32_t now) {
-  if (!this->pairing_)
+  if (this->pairing_)
+    this->publish_status_("Looking for the Commander");
+  if (this->restore_ == Restore::SENT)
+    this->restore_result_(Restore::UNCONFIRMED);
+  if (!this->pairing_ && !this->shutdown_active()) {
+    this->feedback_ = Feedback::UNREACHABLE;
     this->publish_status_(status);
+  }
   if (this->misses_ < MISSES_BEFORE_UNKNOWN && ++this->misses_ == MISSES_BEFORE_UNKNOWN) {
     // Do not keep showing an old reading as if it were current.
     this->publish_readings_({});
@@ -175,6 +245,14 @@ void CommanderLink::loop() {
     BLEClientBase::loop();
 
   const uint32_t now = millis();
+  const bool completed = this->phase_ == Phase::TALKING && this->session_.result() != Result::RUNNING;
+  if (!completed && this->restore_ == Restore::WAITING && until(this->shutdown_at_, now) <= LAST_WRITE_MARGIN) {
+    this->restore_result_(Restore::FAILED);
+    if (this->phase_ != Phase::IDLE && this->phase_ != Phase::CLOSING)
+      this->close_(now);
+  }
+  if (this->restore_ == Restore::SENT && until(this->shutdown_at_, now) <= 0)
+    this->restore_result_(Restore::UNCONFIRMED);
   switch (this->phase_) {
     case Phase::IDLE:
       if (this->state() == ClientState::IDLE)
@@ -203,8 +281,12 @@ void CommanderLink::loop() {
         break;
       }
       this->session_.tick(now);
-      if (this->session_.waiting_for_approval())
+      if (this->waiting_for_approval())
         this->publish_status_("Double-press the right scroll wheel in the car");
+      else if (this->pairing_ && this->session_.report().approved)
+        this->publish_status_("Approved: reading regen");
+      else if (this->pairing_)
+        this->publish_status_("Connecting to the Commander");
       if (this->session_.result() != Result::RUNNING)
         this->session_finished_(now);
       break;
@@ -355,9 +437,18 @@ void CommanderLink::start_session_() {
   const uint32_t now = millis();
   // Decide now, not when the search began, so the latest choice counts.
   this->job_ = {};
-  if (this->pairing_) {
+  if (this->shutdown_active()) {
+    if (this->restore_ != Restore::WAITING || until(this->shutdown_at_, now) <= LAST_WRITE_MARGIN) {
+      this->close_(now);
+      return;
+    }
+    this->job_.level = LEVEL_COUNT - 1;
+    this->job_.even_if_unknown = true;
+    this->job_.usb_reset = true;
+  } else if (this->pairing_) {
     this->job_.pairing = true;
   } else if (this->requests_.expire(now)) {
+    this->feedback_ = Feedback::UNREACHABLE;
     this->publish_status_("Regen not set: request expired");
     this->close_(now);
     return;
@@ -380,6 +471,15 @@ bool CommanderLink::claim_action(const Job &job, uint32_t now) {
   if (this->pairing_ || !this->stored_.approved || this->address_ != this->stored_.address ||
       this->state() != ClientState::ESTABLISHED)
     return false;
+  if (job.usb_reset) {
+    if (this->restore_ != Restore::WAITING || job.level != LEVEL_COUNT - 1 ||
+        until(this->shutdown_at_, now) <= LAST_WRITE_MARGIN || !this->power_check_ || !this->power_check_(true))
+      return false;
+    this->restore_result_(Restore::SENT);
+    return true;
+  }
+  if (this->shutdown_active() || (this->power_check_ && !this->power_check_(false)))
+    return false;
   return this->requests_.claim(job, this->holding_() ? this->selected_level_() : -1, now);
 }
 
@@ -396,6 +496,24 @@ void CommanderLink::session_finished_(uint32_t now) {
   const Result result = this->session_.result();
   const bool was_pairing = this->job_.pairing;
   const bool was_request = this->job_.level >= 0 && this->job_.even_if_unknown;
+
+  if (this->job_.usb_reset) {
+    // A successful action reply alone isn't evidence that regen changed.
+    // A fresh reading of 100% before a write also satisfies this request.
+    if (result == Result::OK || report.action_sent)
+      this->publish_readings_(report);
+    if (result == Result::OK && level_from_raw(report.regen_raw) == LEVEL_COUNT - 1 &&
+        (!report.action_sent || report.action_confirmed)) {
+      this->restore_result_(Restore::VERIFIED);
+    } else if (result == Result::ACTION_REJECTED || result == Result::NOT_APPROVED || result == Result::CANCELLED) {
+      this->restore_result_(Restore::FAILED);
+    } else if (report.action_sent) {
+      this->restore_result_(Restore::UNCONFIRMED);
+    }
+    // Only failed connection attempts before dispatch are retried.
+    this->close_(now);
+    return;
+  }
 
   if (report.approved && was_pairing) {
     // Drop any Hold selection made during pairing before saving the new identity.
@@ -421,6 +539,13 @@ void CommanderLink::session_finished_(uint32_t now) {
 
   switch (result) {
     case Result::OK:
+      this->feedback_ = Feedback::NONE;
+      if (was_pairing)
+        this->feedback_ = Feedback::PAIRED;
+      else if (report.action_sent && !report.action_confirmed)
+        this->feedback_ = Feedback::UNCONFIRMED;
+      else if (was_request || report.action_confirmed)
+        this->feedback_ = Feedback::SET;
       if (report.action_confirmed) {
         this->publish_status_(report.battery < 0 ? "Regen set, battery unavailable" : "Regen set");
       } else if (report.action_sent) {
@@ -439,19 +564,23 @@ void CommanderLink::session_finished_(uint32_t now) {
         this->requests_.cancel();
       this->pairing_ = false;
       this->fail_("Not approved: start pairing again", now);
+      this->feedback_ = was_pairing ? Feedback::PAIR_FAILED : Feedback::REJECTED;
       this->next_check_ = now + REFUSED_DELAY;
       break;
     case Result::NO_DATA:
+      this->feedback_ = was_pairing && report.approved ? Feedback::PAIRED : Feedback::NO_DATA;
       this->publish_status_(was_pairing && report.approved ? "Paired, but no regen reading yet"
                                                           : "Connected, but no regen reading (is the car awake?)");
       this->close_(now);
       break;
     case Result::CANCELLED:
+      this->feedback_ = Feedback::UNCONFIRMED;
       this->publish_status_("Regen not sent: request changed or expired");
       this->close_(now);
       break;
     case Result::ACTION_REJECTED:
       this->fail_("The Commander refused the regen action", now);
+      this->feedback_ = Feedback::REJECTED;
       break;
     case Result::HANDSHAKE_FAILED:
       this->fail_("Secure connection failed", now);

@@ -19,6 +19,9 @@
 
 namespace esphome::commander_link {
 
+enum class Restore : uint8_t { INACTIVE, WAITING, SENT, VERIFIED, UNCONFIRMED, SKIPPED, FAILED };
+enum class Feedback : uint8_t { NONE, PAIRED, PAIR_FAILED, SET, UNCONFIRMED, UNREACHABLE, REJECTED, NO_DATA };
+
 class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Transport {
  public:
   void setup() override;
@@ -44,7 +47,26 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   void stop_hold();
   /// Set a regen level once. The option index is 0..4 for 0..100 %.
   void request_level(int level);
-  bool waiting_for_approval() const { return this->session_.waiting_for_approval(); }
+  bool paired() const { return this->stored_.approved; }
+  bool pairing() const { return this->pairing_; }
+  bool registering() const { return this->pairing_ && this->phase_ == Phase::TALKING; }
+  bool approved_now() const { return this->registering() && this->session_.report().approved; }
+  unsigned approval_seconds() const;
+  bool waiting_for_approval() const { return this->approval_seconds() > 0; }
+  bool busy() const { return this->phase_ != Phase::IDLE || this->requests_.pending() || this->pairing_; }
+  bool setting() const {
+    return this->requests_.pending() || (this->phase_ == Phase::TALKING && this->session_.report().action_sent);
+  }
+  Feedback feedback() const { return this->feedback_; }
+
+  // Used by the M5Stick package only. The callback checks live PMIC power
+  // immediately before a write, including between the periodic power samples.
+  void set_power_check(bool (*check)(bool shutdown)) { this->power_check_ = check; }
+  void usb_removed();
+  void usb_returned();
+  Restore restore() const { return this->restore_; }
+  bool shutdown_active() const { return this->restore_ != Restore::INACTIVE; }
+  unsigned shutdown_seconds() const;
 
  protected:
   enum class Phase : uint8_t { IDLE, SEARCHING, CONNECTING, NAMING, SUBSCRIBING, TALKING, CLOSING };
@@ -58,6 +80,7 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   bool exchange(Endpoint endpoint, const uint8_t *data, size_t len) override;
   bool claim_action(const Job &job, uint32_t now) override;
   void disarm_();
+  void restore_result_(Restore result);
   void publish_readings_(const Report &report);
   void save_();
   void plan_(uint32_t now);
@@ -109,6 +132,10 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   uint32_t pairing_deadline_{0};
   uint8_t misses_{0};
   bool pairing_{false};
+  Feedback feedback_{Feedback::NONE};
+  bool (*power_check_)(bool){nullptr};
+  Restore restore_{Restore::INACTIVE};
+  uint32_t shutdown_at_{0};
 };
 
 }  // namespace esphome::commander_link

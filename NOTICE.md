@@ -1,5 +1,9 @@
 # Third-party code
 
+The M5StickC Plus wiring, display power, motion detection and tests adapt [BLE Button Bridge](https://github.com/usernamefourzerofour/ble-button-bridge/tree/650fc98a9bb5ec6c6f6459c7f498e8ba0cbb5f4a), MIT, Copyright (c) 2026 usernamefourzerofour, Copyright (c) 2025 Beat (original s3xy-virtual-button). The MIT terms below apply.
+
+The display uses Inter, Copyright 2020 The Inter Project Authors. ESPHome downloads it at build time. See [SIL Open Font License 1.1](docs/Inter-OFL.txt).
+
 In `components/commander_link/`:
 
 - `pb.*`, `sec1.*` and `tests/golden_handshake.json`: [Wattline Embedded](https://github.com/cchvuth/wattline-embedded), commit `7670be0`. MIT, Copyright (c) 2026 the Wattline authors. Changed: include paths and C++ guards.

@@ -11,3 +11,7 @@ for f in pb sec1 tiny_aes monocypher; do
 done
 g++ $flags -std=c++20 "$src/commander_session.cpp" tests/commander_session_test.cpp "$out"/*.o -o "$out/test"
 "$out/test"
+for suite in stick_motion stick_controls; do
+  g++ $flags -std=c++20 "tests/${suite}_test.cpp" -o "$out/$suite"
+  "$out/$suite"
+done

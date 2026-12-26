@@ -7,7 +7,7 @@ package=${1:-m5stickc-plus}
 out=${BUILD_DIR:-/tmp/commander-link-build}/$package
 mkdir -p "$out"
 cp "$repo"/*.yaml "$out/"
-sed -i "s#source: github://.*#source: {type: local, path: $repo/components}#; /refresh: always/d" "$out/commander-link.yaml"
+cp -R "$repo/components" "$out/"
 cat > "$out/device.yaml" <<YAML
 esphome:
   name: commander-link

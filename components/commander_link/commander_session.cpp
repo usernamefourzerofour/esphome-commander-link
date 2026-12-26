@@ -299,12 +299,14 @@ void Session::check_reading_(uint32_t now) {
   if (this->step_ == Step::READ && current >= 0) {
     if (this->job_.level >= 0 && current != this->job_.level) {
       this->act_(now);
-    } else if (this->report_.battery >= 0) {
+    } else if (this->report_.battery >= 0 || this->job_.usb_reset) {
+      // Shutdown has a hard deadline. Do not lose a confirmed reset while
+      // waiting for unrelated telemetry at the end of the countdown.
       this->finish_(Result::OK);
     }
   } else if (this->step_ == Step::VERIFY) {
     this->report_.action_confirmed = current == this->job_.level;
-    if (this->report_.action_confirmed && this->report_.battery >= 0)
+    if (this->report_.action_confirmed && (this->report_.battery >= 0 || this->job_.usb_reset))
       this->finish_(Result::OK);
   }
 }

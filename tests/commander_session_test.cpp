@@ -181,6 +181,11 @@ static uint32_t run(Session &session, FakeCommander &car, const Job &job, uint32
   session.start(job, PHONE, secret.data(), now);
   while (session.result() == Result::RUNNING) {
     CHECK(now - begin < 120000);
+    if (job.pairing) {
+      const auto seconds = session.approval_seconds(now);
+      CHECK(seconds <= 60);
+      CHECK(!seconds || (session.waiting_for_approval() && !session.report().approved));
+    }
     if (press_at && now - begin >= press_at)
       car.press_scroll_wheel();
     if (!car.pushes.empty()) {
@@ -372,6 +377,21 @@ int main() {
       Session s(&car);
       run(s, car, Job{false, 2, false});
       CHECK(s.result() == Result::NO_DATA && car.actions.empty());
+    }
+    {  // A missing battery reading must not consume the last seconds of shutdown.
+      FakeCommander car;
+      car.no_battery = true;
+      car.regen = 50;
+      Session s(&car);
+      const Job restore{false, 4, true, 0, true};
+      CHECK(run(s, car, restore) < 1000 && s.report().action_confirmed && car.actions.size() == 1);
+      CHECK(car.actions[0] == 14 && s.report().battery == -1);
+      CHECK(run(s, car, restore) < 1000 && !s.report().action_sent && car.actions.size() == 1);
+      CHECK(level_from_raw(s.report().regen_raw) == 4 && s.result() == Result::OK);
+      car.regen = 100;
+      car.obeys = false;
+      CHECK(run(s, car, restore) >= 4000 && s.report().action_sent && !s.report().action_confirmed);
+      CHECK(car.actions.size() == 2);
     }
     {  // not approved: stops at once unless pairing
       FakeCommander car;

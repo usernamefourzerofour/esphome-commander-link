@@ -1,9 +1,4 @@
-# Commander Link on an M5StickC Plus. Includes commander-link.yaml and adds:
-#   - front button: short press = check now, hold 3 seconds = pair
-#   - red LED blinks while the Commander waits for the double press in the car
-#   - power off 30 seconds after USB power disappears (it starts again with USB)
-# The screen stays off.
-
+# M5StickC Plus with AXP192, MPU6886 and a 135 x 240 ST7789V.
 packages:
   link: !include commander-link.yaml
 
@@ -13,6 +8,21 @@ i2c:
   scl: GPIO22
   scan: false
 
+spi:
+  clk_pin: GPIO13
+  mosi_pin: GPIO15
+
+deep_sleep:
+  id: parked_sleep
+  wakeup_pin:
+    number: GPIO35
+    inverted: true
+  esp32_ext1_wakeup:
+    pins:
+      - number: GPIO39
+        allow_other_uses: true
+    mode: ALL_LOW
+
 output:
   - platform: gpio
     id: red_led
@@ -20,7 +30,110 @@ output:
       number: GPIO10
       inverted: true
 
+font:
+  - file: "gfonts://Inter@700"
+    id: caption
+    size: 13
+    bpp: 4
+    glyphs: " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz%+:./-?"
+  - file: "gfonts://Inter@700"
+    id: headline
+    size: 20
+    bpp: 4
+    glyphs: " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz%+:./-?"
+  - file: "gfonts://Inter@700"
+    id: digits
+    size: 48
+    bpp: 4
+    glyphs: "0123456789-"
+
+display:
+  - platform: mipi_spi
+    id: m5_display
+    model: ST7789V
+    dimensions:
+      width: 135
+      height: 240
+      offset_width: 52
+      offset_height: 40
+    cs_pin: GPIO5
+    dc_pin: GPIO23
+    reset_pin: GPIO18
+    invert_colors: true
+    rotation: 90
+    buffer_size: 20%
+    update_interval: never
+    lambda: |-
+      id(screen_frame).draw(it, id(caption), id(headline), id(digits));
+
+switch:
+  - platform: template
+    name: Sleep when stationary
+    id: sleep_when_still
+    icon: mdi:sleep
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+number:
+  - platform: template
+    name: Stillness sleep delay
+    id: stillness_sleep_delay
+    icon: mdi:timer-sand
+    entity_category: config
+    unit_of_measurement: min
+    mode: box
+    min_value: 1
+    max_value: 120
+    step: 1
+    initial_value: 10
+    restore_value: true
+    optimistic: true
+  - platform: template
+    name: Wake motion threshold
+    id: wake_motion_threshold
+    icon: mdi:vibrate
+    entity_category: config
+    mode: box
+    min_value: 1
+    max_value: 64
+    step: 1
+    initial_value: 16
+    restore_value: true
+    optimistic: true
+  - platform: template
+    name: Screen timeout
+    id: screen_timeout
+    icon: mdi:monitor-off
+    entity_category: config
+    unit_of_measurement: s
+    mode: box
+    min_value: 0
+    max_value: 600
+    step: 5
+    initial_value: 60
+    restore_value: true
+    optimistic: true
+
 binary_sensor:
+  - platform: template
+    id: usb_power
+    name: USB power
+    device_class: power
+    entity_category: diagnostic
+  - platform: gpio
+    id: side_button
+    internal: true
+    pin:
+      number: GPIO39
+      inverted: true
+      allow_other_uses: true
+    filters:
+      - delayed_on_off: 20ms
+    on_press:
+      - script.execute: {id: key_event, front: false, down: true}
+    on_release:
+      - script.execute: {id: key_event, front: false, down: false}
   - platform: gpio
     id: front_button
     internal: true
@@ -29,69 +142,146 @@ binary_sensor:
       inverted: true
     filters:
       - delayed_on_off: 20ms
-    on_click:
-      - min_length: 50ms
-        max_length: 1000ms
-        then:
-          - lambda: id(commander).check_now();
-      - min_length: 3s
-        max_length: 20s
-        then:
-          - lambda: id(commander).pair();
-  - platform: template
-    id: usb_power
-    name: USB power
-    device_class: power
-    entity_category: diagnostic
+    on_press:
+      - script.execute: {id: key_event, front: true, down: true}
+    on_release:
+      - script.execute: {id: key_event, front: true, down: false}
 
 globals:
-  - id: usb_seen
+  - id: stick_motion
+    type: commander_link::StickMotion
+  - id: supply
+    type: commander_link::StickPower
+  - id: stick_keys
+    type: commander_link::StickControls
+  - id: screen_frame
+    type: commander_link::StickFrame
+  - id: usb_at_sleep
     type: bool
+    restore_value: true
+    storage: rtc
     initial_value: "false"
-  - id: usb_lost_seconds
-    type: int
-    initial_value: "0"
+
+sensor:
+  - platform: template
+    name: Stillness sleep remaining
+    entity_category: diagnostic
+    unit_of_measurement: s
+    accuracy_decimals: 0
+    update_interval: 1s
+    lambda: |-
+      int seconds = id(stick_motion).remaining(millis());
+      return seconds < 0 ? NAN : float(seconds);
 
 esphome:
   on_boot:
-    - priority: 700
+    # I2C is up. Power the LCD before its driver starts and read the IRQ first.
+    - priority: 900
       then:
-        # AXP192 power chip: switch off the unused screen (LDO2 and LDO3).
         - lambda: |-
-            const uint8_t reg = 0x12;
-            uint8_t outputs = 0;
-            if (id(bus_i2c)->write_readv(0x34, &reg, 1, &outputs, 1) != i2c::ERROR_OK) return;
-            const uint8_t data[2] = {reg, static_cast<uint8_t>(outputs & ~0x0C)};
-            id(bus_i2c)->write(0x34, data, 2);
+            id(supply).begin(id(bus_i2c), deep_sleep::woke_from_deep_sleep());
+            if (!id(stick_motion).configure(id(bus_i2c)))
+              ESP_LOGW("stick", "Motion sensor unavailable. Staying awake.");
+            id(commander).set_power_check([](bool shutdown) {
+              return id(supply).matches(id(bus_i2c), shutdown);
+            });
+    - priority: -100
+      then:
+        - lambda: |-
+            if (deep_sleep::woke_from_deep_sleep())
+              id(supply).arm_after_sleep(id(usb_at_sleep));
+            id(stick_keys).wake(millis());
 
-interval:
-  - interval: 400ms
+script:
+  - id: key_event
+    parameters:
+      front: bool
+      down: bool
     then:
       - lambda: |-
-          static bool on = false;
-          on = id(commander).waiting_for_approval() && !on;
-          on ? id(red_led).turn_on() : id(red_led).turn_off();
-  - interval: 1s
-    then:
-      - lambda: |-
-          // AXP192 register 0x00: bit 7 = ACIN present, bit 5 = VBUS present.
-          const uint8_t reg = 0x00;
-          uint8_t power = 0;
-          if (id(bus_i2c)->write_readv(0x34, &reg, 1, &power, 1) != i2c::ERROR_OK) return;
-          const bool usb = (power & 0xA0) != 0;
-          id(usb_power).publish_state(usb);
-          if (usb) {
-            id(usb_seen) = true;
-            id(usb_lost_seconds) = 0;
+          using Keys = commander_link::StickControls;
+          auto &keys = id(stick_keys);
+          const auto now = millis();
+          id(stick_motion).reset_timer(now);
+          const bool locked = id(commander).pairing() || id(commander).shutdown_active() || !id(supply).stable();
+          if (down) {
+            keys.press(front, now, locked);
             return;
           }
-          // Only after USB has been seen, so a start on battery stays on.
-          if (!id(usb_seen) || ++id(usb_lost_seconds) < 30) return;
-          const uint8_t off_reg = 0x32;
-          uint8_t value = 0;
-          if (id(bus_i2c)->write_readv(0x34, &off_reg, 1, &value, 1) != i2c::ERROR_OK) return;
-          ESP_LOGW("commander_link", "USB power gone, powering off");
-          App.run_safe_shutdown_hooks();
-          global_preferences->sync();
-          const uint8_t data[2] = {off_reg, static_cast<uint8_t>(value | 0x80)};
-          if (id(bus_i2c)->write(0x34, data, 2) != i2c::ERROR_OK) App.reboot();
+          const float regen = id(regen_level).state;
+          const int current = std::isfinite(regen) ? int(regen / 25) : id(regen_choice).active_index().value_or(4);
+          const bool can_edit = id(commander).paired() &&
+                                id(commander).feedback() != commander_link::Feedback::PAIR_FAILED;
+          const int action = keys.release(front, now, locked, can_edit, current);
+          if (action == Keys::PAIR)
+            id(commander).pair();
+          else if (action == Keys::CHECK)
+            id(commander).check_now();
+          else if (action >= 0)
+            id(regen_choice).make_call().set_index(action).perform();
+
+interval:
+  - interval: 100ms
+    startup_delay: 500ms
+    then:
+      - lambda: |-
+          using namespace commander_link;
+          auto *bus = id(bus_i2c);
+          auto &power = id(supply);
+          auto &keys = id(stick_keys);
+          auto &motion = id(stick_motion);
+          auto *link = id(commander);
+          const uint32_t now = millis();
+          const auto edge = power.sample(StickPower::live(bus), now);
+          if (power.stable()) id(usb_at_sleep) = power.usb();
+          if (power.stable() && (!id(usb_power).has_state() || id(usb_power).state != power.usb()))
+            id(usb_power).publish_state(power.usb());
+          if (edge != StickPower::Edge::NONE) {
+            keys.wake(now);
+            keys.cancel();
+            motion.reset_timer(now);
+            if (edge == StickPower::Edge::REMOVED)
+              link->usb_removed();
+            else
+              link->usb_returned();
+          }
+
+          const bool locked = link->pairing() || link->shutdown_active();
+          const bool led = link->waiting_for_approval() && (now / 400) % 2;
+          led ? id(red_led).turn_on() : id(red_led).turn_off();
+          const bool was_lit = keys.lit();
+          const bool lit = keys.update(now, unsigned(id(screen_timeout).state), locked, link->setting());
+          // A temporary bus error must not leave the pairing prompt dark.
+          static int backlight = -1;
+          if (backlight != int(lit) && StickPower::light(bus, lit)) backlight = int(lit);
+          if (lit) {
+            const auto frame = StickFrame::capture(*link, keys, now, id(regen_level).state, id(car_battery).state,
+                id(regen_choice).active_index().value_or(4), id(hold_regen).state, power.usb(), motion.remaining(now));
+            if (!was_lit || !(frame == id(screen_frame))) {
+              id(screen_frame) = frame;
+              id(m5_display).update();
+            }
+          }
+
+          bool updating = false;
+          #ifdef USE_OTA
+          updating = ota::UpdateLock::any_held();
+          #endif
+          if (link->shutdown_active() && link->shutdown_seconds() == 0 && !updating && power.matches(bus, true)) {
+            App.run_safe_shutdown_hooks();
+            global_preferences->sync();
+            // The cable can come back even during shutdown hooks.
+            if (!power.power_off(bus)) App.reboot();
+            return;
+          }
+          const bool idle = !locked && !updating && !link->busy() && power.stable() &&
+                            !keys.editing() && !id(front_button).state && !id(side_button).state;
+          const unsigned minutes = id(sleep_when_still).state ? unsigned(id(stillness_sleep_delay).state) : 0;
+          if (motion.tick(bus, now, minutes, unsigned(id(wake_motion_threshold).state), idle, power.usb())) {
+            global_preferences->sync();
+            StickPower::light(bus, false);
+            id(parked_sleep).begin_sleep(true);
+            // Only reached if sleep was cancelled.
+            motion.configure(bus);
+            backlight = -1;
+          }

@@ -30,6 +30,7 @@ struct Job {
   int level{-1};                // wanted level, -1 to only read
   bool even_if_unknown{false};  // only an explicit one-shot request can do this
   uint32_t generation{0};
+  bool usb_reset{false};       // owned by the power-off countdown, never by Hold
 };
 
 // Only the latest manual choice can be pending. A session carries a snapshot,
@@ -92,6 +93,10 @@ class Session {
   Result result() const { return this->result_; }
   const Report &report() const { return this->report_; }
   bool waiting_for_approval() const { return this->result_ == Result::RUNNING && this->asked_for_approval_; }
+  unsigned approval_seconds(uint32_t now) const {
+    const auto left = until(this->approval_deadline_, now);
+    return this->waiting_for_approval() && left > 0 ? (left + 999) / 1000 : 0;
+  }
 
  protected:
   enum class Step : uint8_t { IDLE, HELLO, PROOF, REGISTER, APPROVAL, SUBSCRIBE, REFRESH, READ, ACTION, VERIFY };
