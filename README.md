@@ -2,7 +2,7 @@
 
 Read and set regenerative braking on a Tesla from Home Assistant, by letting an ESP32 talk directly to an Enhance Auto S3XY Commander over Bluetooth. It connects the way a phone does, so no virtual button is involved.
 
-> **Status: 0.1.0, not yet tested in a car.** The protocol code passes tests against a simulated Commander, and the firmware builds.
+> **Version 0.1.1** builds for M5StickC Plus with ESPHome 2026.12.2 and passes simulated Commander tests. It has not been tested in a vehicle.
 
 ## What you get
 
@@ -17,6 +17,9 @@ Read and set regenerative braking on a Tesla from Home Assistant, by letting an 
 | **Pair with Commander**, **Check now** | Buttons |
 
 Hold regen runs on the device, so it also works in the car without Wi-Fi or a phone.
+It can change a level set on your phone back to the selected level at the next check.
+Turn it off before using another app to control regen. Turning it off cancels unsent
+requests. You can still use **Set regen** afterwards.
 
 ## Install on an M5StickC Plus
 
@@ -41,6 +44,9 @@ For another ESP32 with Bluetooth, use `files: [commander-link.yaml]`.
 ## Pair
 
 Do this once, parked and with the car awake.
+Starting pairing clears pending commands and turns **Hold regen** off. Changes made
+during pairing are not sent. After pairing, check the selected level before turning
+**Hold regen** back on.
 
 1. Close the S3XY app and other apps that use the Commander.
 2. Press **Pair with Commander** in Home Assistant, or hold the front button on the M5Stick for 3 seconds and let go.
@@ -63,8 +69,9 @@ Regen changes how the car slows down when you lift your foot. Be ready to brake,
 ## Good to know
 
 - The Commander accepts one phone-like connection at a time. This device connects for a few seconds and lets go. While it is connected, the phone apps cannot connect, and the other way round. Raise **Check interval** if that gets in the way.
-- **Regen sent, but the car did not confirm it** means the Commander accepted the request but the reading did not change. Hold regen pauses for 10 minutes after three of those in a row.
-- A level chosen while the Commander is out of reach is dropped after a minute.
+- **Regen sent, but the car did not confirm it** means the Commander accepted the request but no matching reading arrived. Hold regen pauses for 10 minutes after three of those in a row.
+- A new selection replaces any pending one. Manual requests expire after 60 seconds, even if the device is still connecting. A command already sent cannot be recalled.
+- The battery and regen readings can arrive separately. A completed check marks a missing or invalid reading as unknown without clearing the other reading.
 - The M5StickC Plus powers off 30 seconds after USB power disappears and starts again when it returns. Its screen stays off.
 
 ## Develop

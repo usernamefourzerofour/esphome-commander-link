@@ -5,7 +5,7 @@ esphome:
   min_version: 2026.11.0
   project:
     name: usernamefourzerofour.commander-link
-    version: "0.1.0"
+    version: "0.1.1"
 
 # Keep working in the car, away from Wi-Fi and Home Assistant.
 wifi:
@@ -76,6 +76,8 @@ switch:
     restore_mode: RESTORE_DEFAULT_OFF
     on_turn_on:
       - lambda: id(commander).check_now();
+    on_turn_off:
+      - lambda: id(commander).stop_hold();
 
 number:
   - platform: template

@@ -54,6 +54,13 @@ class FakeCommander : public Transport {
   std::vector<int> actions;
   std::string phone_id;
   std::vector<Bytes> replies, pushes;
+  bool no_battery{false}, late_battery{false};
+  RequestQueue *requests{nullptr};
+  int hold_level{-1};
+
+  bool claim_action(const Job &job, uint32_t at) override {
+    return requests == nullptr || requests->claim(job, hold_level, at);
+  }
 
   void press_scroll_wheel() { approved = true; }
 
@@ -156,7 +163,8 @@ class FakeCommander : public Transport {
 
   void push() {
     Message d;
-    d.u(111, 73);
+    if (!no_battery && !late_battery)
+      d.u(111, 73);
     if (!no_regen)
       d.u(67, regen);
     pushes.push_back(Message().u(1, 16).b(25, d.done()).done());
@@ -183,6 +191,10 @@ static uint32_t run(Session &session, FakeCommander &car, const Job &job, uint32
       const Bytes r = car.replies.front();
       car.replies.erase(car.replies.begin());
       session.on_reply(r.data(), r.size(), now);
+    } else if (car.late_battery && session.report().battery < 0) {
+      // Separate push after the refresh or action reply and the regen sample.
+      const Bytes p = Message().u(1, 16).b(25, Message().u(111, 73).done()).done();
+      session.on_push(p.data(), p.size(), now);
     }
     now += 50;
     session.tick(now);
@@ -207,6 +219,101 @@ int main() {
   // Run everything twice: from zero, and across the 49-day millis() wrap.
   for (uint32_t origin : {0u, 0xFFFFE000u}) {
     now = origin;
+    {  // A manual choice expires at exactly 60 s, even across millis() wrap.
+      RequestQueue requests;
+      requests.set(1, origin);
+      CHECK(requests.claim(requests.plan(-1), -1, origin + 59999));
+      CHECK(!requests.pending());
+      requests.set(1, origin);
+      CHECK(!requests.claim(requests.plan(-1), -1, origin + 60000));
+      CHECK(!requests.pending());
+    }
+    for (int replacement : {1, 3}) {
+      RequestQueue requests;
+      requests.set(1, now);
+      const Job first = requests.plan(-1);
+      CHECK(requests.claim(first, -1, now));
+      // A newer choice survives a lost reply and a late completion, even
+      // when the two requests have the same level.
+      requests.set(replacement, now + 1);
+      requests.complete(first);
+      CHECK(requests.pending() && requests.plan(-1).level == replacement);
+      CHECK(!requests.claim(first, -1, now + 2));
+      const Job next = requests.plan(-1);
+      CHECK(requests.claim(next, -1, now + 2));
+      CHECK(!requests.claim(next, -1, now + 3));
+    }
+    {  // Re-pairing invalidates an unsent job. A later choice cannot revive it.
+      RequestQueue requests;
+      requests.set(2, now);
+      const Job old = requests.plan(-1);
+      requests.cancel();
+      CHECK(!requests.pending());
+      requests.set(2, now);
+      CHECK(!requests.claim(old, -1, now));
+      requests.complete(old);
+      CHECK(requests.pending());
+      requests.complete(requests.plan(-1));
+      CHECK(!requests.pending());
+    }
+    for (int live_hold : {-1, 3}) {
+      RequestQueue requests;
+      FakeCommander car;
+      car.requests = &requests;
+      const Job planned = requests.plan(2);
+      car.hold_level = live_hold;  // turned off or changed before the write
+      Session s(&car);
+      run(s, car, planned);
+      CHECK(s.result() == Result::CANCELLED && !s.report().action_sent && car.actions.empty());
+    }
+    {  // A fast off/on cycle must start a new check, not revive an older one.
+      RequestQueue requests;
+      const Job old = requests.plan(2);
+      requests.cancel();
+      CHECK(!requests.claim(old, 2, now));
+      const Job current = requests.plan(2);
+      CHECK(requests.claim(current, 2, now));
+      requests.set(3, now);
+      CHECK(!requests.claim(current, 2, now));
+      CHECK(requests.claim(requests.plan(2), 2, now));
+    }
+    for (bool missing : {false, true}) {
+      RequestQueue requests;
+      FakeCommander car;
+      car.requests = &requests;
+      car.no_regen = missing;
+      Session s(&car);
+      // Expire while connecting, or while waiting for the missing regen field.
+      requests.set(2, now - (missing ? 58000 : 59900));
+      run(s, car, requests.plan(-1));
+      CHECK(s.result() == Result::CANCELLED && !requests.pending() && car.actions.empty());
+      requests.set(2, now);
+      const Job old = requests.plan(-1);
+      requests.set(3, now);
+      run(s, car, old);
+      CHECK(s.result() == Result::CANCELLED && requests.pending() && car.actions.empty());
+    }
+    for (int level : {-1, 2, 4}) {  // read only, set, already at target
+      for (bool late : {true, false}) {
+        FakeCommander car;
+        car.late_battery = late;
+        car.no_battery = !late;
+        Session s(&car);
+        const uint32_t took = run(s, car, Job{false, level, level >= 0});
+        CHECK(s.result() == Result::OK && s.report().regen_raw == (level == 2 ? 100 : 200));
+        CHECK(s.report().battery == (late ? 73 : -1));
+        CHECK(s.report().action_confirmed == (level == 2));
+        CHECK(car.actions.size() == (level == 2 ? 1u : 0u));
+        CHECK(took < 5000 && (late || took >= 4000));
+      }
+    }
+    {  // Invalid regen cannot yield an OK read or discard a good battery.
+      FakeCommander car;
+      car.regen = 201;
+      Session s(&car);
+      run(s, car, Job{});
+      CHECK(s.result() == Result::NO_DATA && s.report().regen_raw == -1 && s.report().battery == 73);
+    }
     {  // read only
       FakeCommander car;
       Session s(&car);
@@ -235,6 +342,7 @@ int main() {
       Session s(&car);
       run(s, car, Job{false, 2, false});
       CHECK(s.result() == Result::OK && s.report().action_sent && !s.report().action_confirmed);
+      CHECK(s.report().regen_raw == -1);
       CHECK(car.actions.size() == 1);
     }
     {  // refused action, and a lost reply: still only one action

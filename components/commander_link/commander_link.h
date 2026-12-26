@@ -40,6 +40,8 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   void pair();
   /// Read now, without waiting for the interval.
   void check_now();
+  /// Invalidate outstanding work on the falling edge, even if re-enabled quickly.
+  void stop_hold();
   /// Set a regen level once. The option index is 0..4 for 0..100 %.
   void request_level(int level);
   bool waiting_for_approval() const { return this->session_.waiting_for_approval(); }
@@ -54,6 +56,9 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   };
 
   bool exchange(Endpoint endpoint, const uint8_t *data, size_t len) override;
+  bool claim_action(const Job &job, uint32_t now) override;
+  void disarm_();
+  void publish_readings_(const Report &report);
   void save_();
   void plan_(uint32_t now);
   void search_(uint32_t now);
@@ -75,6 +80,7 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   };
 
   Session session_{this};
+  RequestQueue requests_;
   HoldPolicy hold_;
   Stored stored_{};
   ESPPreferenceObject preference_;
@@ -101,8 +107,6 @@ class CommanderLink final : public esp32_ble_client::BLEClientBase, protected Tr
   uint32_t next_check_{0};
   uint32_t next_attempt_{0};
   uint32_t pairing_deadline_{0};
-  uint32_t request_deadline_{0};
-  int requested_level_{-1};
   uint8_t misses_{0};
   bool pairing_{false};
 };

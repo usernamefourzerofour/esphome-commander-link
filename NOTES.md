@@ -20,6 +20,9 @@ Regen raw values: 0 is 0 %, 1–50 is 25 %, 51–100 is 50 %, 101–150 is 75 %,
 ## Rules
 
 - An action is sent once per session and never repeated after a lost reply.
+- A manual choice expires 60 seconds after selection. The last check before a write compares the request generation, the live Hold setting for automatic jobs, and the approved Commander. Claiming a manual choice consumes it before transmission. Late replies cannot clear a later choice.
+- Turning Hold off or starting pairing cancels pending work. Pairing is read-only and disarms Hold even if pairing fails.
+- Read and verify each have a four-second window. Keep collecting separate pushes for fields 67 and 111 within that window. Only a post-write regen sample can confirm a change.
 - Hold acts only on a known reading.
 - Only actions that set a fixed regen level are used, not toggles.
 

@@ -25,9 +25,36 @@ void format_phone_id(const uint8_t random[16], char out[PHONE_ID_LEN + 1]);
 
 enum class Endpoint : uint8_t { SESSION, API };
 
+struct Job {
+  bool pairing{false};
+  int level{-1};                // wanted level, -1 to only read
+  bool even_if_unknown{false};  // only an explicit one-shot request can do this
+  uint32_t generation{0};
+};
+
+// Only the latest manual choice can be pending. A session carries a snapshot,
+// never a reference to a later request, even if the two levels are identical.
+class RequestQueue {
+ public:
+  void set(int level, uint32_t now);
+  void cancel();
+  bool pending() const { return this->level_ >= 0; }
+  bool expire(uint32_t now);
+  Job plan(int hold_level) const;
+  bool claim(const Job &job, int hold_level, uint32_t now);
+  void complete(const Job &job);
+
+ private:
+  int level_{-1};
+  uint32_t deadline_{0};
+  uint32_t generation_{0};
+};
+
 class Transport {
  public:
   virtual ~Transport() = default;
+  /// Recheck live intent just before a write, including the read timeout path.
+  virtual bool claim_action(const Job &job, uint32_t now) = 0;
   /// Write a message and read the reply. The reply arrives in Session::on_reply().
   virtual bool exchange(Endpoint endpoint, const uint8_t *data, size_t len) = 0;
 };
@@ -40,12 +67,7 @@ enum class Result : uint8_t {
   PROTOCOL_ERROR,    // unexpected or missing reply
   NO_DATA,           // connected, but no regen reading arrived
   ACTION_REJECTED,   // the Commander refused the regen action
-};
-
-struct Job {
-  bool pairing{false};      // keep asking until the owner approves in the car
-  int level{-1};            // wanted level, -1 to only read
-  bool even_if_unknown{false};  // send although regen could not be read
+  CANCELLED,         // the session no longer owns a live request
 };
 
 struct Report {

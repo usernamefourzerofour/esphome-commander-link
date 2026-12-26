@@ -22,11 +22,53 @@ static constexpr uint32_t READ_TIMEOUT = 4000;
 static constexpr uint32_t VERIFY_TIMEOUT = 4000;
 static constexpr uint32_t APPROVAL_RETRY = 2000;
 static constexpr uint32_t APPROVAL_TIMEOUT = 60000;
+static constexpr uint32_t REQUEST_LIFETIME = 60000;
 
 int level_from_raw(int raw) {
   if (raw < 0 || raw > 200)
     return -1;
   return (raw + 49) / 50;  // 0, 1-50, 51-100, 101-150, 151-200
+}
+
+void RequestQueue::set(int level, uint32_t now) {
+  this->generation_++;
+  this->level_ = level;
+  this->deadline_ = now + REQUEST_LIFETIME;
+}
+
+void RequestQueue::cancel() {
+  this->generation_++;
+  this->level_ = -1;
+}
+
+bool RequestQueue::expire(uint32_t now) {
+  if (!this->pending() || until(this->deadline_, now) > 0)
+    return false;
+  this->cancel();
+  return true;
+}
+
+Job RequestQueue::plan(int hold_level) const {
+  return {false, this->pending() ? this->level_ : hold_level, this->pending(), this->generation_};
+}
+
+bool RequestQueue::claim(const Job &job, int hold_level, uint32_t now) {
+  if (job.pairing || job.level < 0 || job.level >= LEVEL_COUNT || job.generation != this->generation_)
+    return false;
+  if (!job.even_if_unknown)
+    return !this->pending() && job.level == hold_level;
+  if (job.level != this->level_ || this->expire(now))
+    return false;
+  // Consume before dispatch. A disconnect cannot replay this command or
+  // erase a new one that arrived while its reply was in flight.
+  this->cancel();
+  return true;
+}
+
+void RequestQueue::complete(const Job &job) {
+  // An already-satisfied request finishes without ever claiming a write.
+  if (job.even_if_unknown && job.generation == this->generation_)
+    this->cancel();
 }
 
 void format_phone_id(const uint8_t random[16], char out[PHONE_ID_LEN + 1]) {
@@ -133,6 +175,10 @@ void Session::subscribe_(uint32_t now) {
 }
 
 void Session::act_(uint32_t now) {
+  if (!this->transport_->claim_action(this->job_, now)) {
+    this->finish_(Result::CANCELLED);
+    return;
+  }
   uint8_t state[2], config[16], body[24];
   pb_out s = {state, 0, sizeof(state), 0}, c = {config, 0, sizeof(config), 0}, out = {body, 0, sizeof(body), 0};
   pb_varint(&s, REGEN_SET_FIRST + this->job_.level);
@@ -142,6 +188,7 @@ void Session::act_(uint32_t now) {
   pb_b(&out, 1, config, c.n);
   // Mark it first. A lost reply is ambiguous, so the action is never repeated here.
   this->report_.action_sent = true;
+  this->report_.regen_raw = -1;  // A pre-write sample cannot show the outcome.
   this->request_(REQ_TRY_ACTION, FIELD_TRY_ACTION, body, out.n, Step::ACTION, now);
 }
 
@@ -240,28 +287,25 @@ void Session::on_push(const uint8_t *data, size_t len, uint32_t now) {
   if (!pb_ok(data, len) || !pb_get_u(data, len, 1, &type) || type != PUSH_VEHICLE_DATA ||
       !pb_get_b(data, len, FIELD_VEHICLE_DATA, &body, &body_len) || !pb_ok(body, body_len))
     return;
-  if (pb_get_u(body, body_len, DATA_BATTERY, &value) && value <= 100)
-    this->report_.battery = static_cast<int>(value);
-  if (pb_get_u(body, body_len, DATA_REGEN, &value) && value <= 0xFFFF)
-    this->report_.regen_raw = static_cast<int>(value);
+  if (pb_get_u(body, body_len, DATA_BATTERY, &value))
+    this->report_.battery = value <= 100 ? static_cast<int>(value) : -1;
+  if (pb_get_u(body, body_len, DATA_REGEN, &value))
+    this->report_.regen_raw = value <= 200 ? static_cast<int>(value) : -1;
   this->check_reading_(now);
 }
 
 void Session::check_reading_(uint32_t now) {
-  if (this->report_.regen_raw < 0)
-    return;
   const int current = level_from_raw(this->report_.regen_raw);
-  if (this->step_ == Step::READ) {
-    if (this->job_.level < 0 || current == this->job_.level) {
-      this->finish_(Result::OK);
-    } else if (current < 0 && !this->job_.even_if_unknown) {
-      this->finish_(Result::NO_DATA);
-    } else {
+  if (this->step_ == Step::READ && current >= 0) {
+    if (this->job_.level >= 0 && current != this->job_.level) {
       this->act_(now);
+    } else if (this->report_.battery >= 0) {
+      this->finish_(Result::OK);
     }
-  } else if (this->step_ == Step::VERIFY && current == this->job_.level) {
-    this->report_.action_confirmed = true;
-    this->finish_(Result::OK);
+  } else if (this->step_ == Step::VERIFY) {
+    this->report_.action_confirmed = current == this->job_.level;
+    if (this->report_.action_confirmed && this->report_.battery >= 0)
+      this->finish_(Result::OK);
   }
 }
 
@@ -277,14 +321,18 @@ void Session::tick(uint32_t now) {
       }
       break;
     case Step::READ:
-      if (this->job_.level >= 0 && this->job_.even_if_unknown) {
+      // Separate battery and regen pushes share the original read deadline.
+      // Missing battery alone must never trigger a write.
+      if (level_from_raw(this->report_.regen_raw) >= 0) {
+        this->finish_(Result::OK);
+      } else if (this->job_.level >= 0 && this->job_.even_if_unknown) {
         this->act_(now);
       } else {
         this->finish_(Result::NO_DATA);
       }
       break;
     case Step::VERIFY:
-      this->finish_(Result::OK);  // accepted, but report().action_confirmed stays false
+      this->finish_(Result::OK);  // Keep the actual confirmation, even with no battery.
       break;
     case Step::HELLO:
     case Step::PROOF:

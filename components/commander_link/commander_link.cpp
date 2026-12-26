@@ -23,7 +23,6 @@ static constexpr uint16_t NAME_DESCRIPTOR = 0x2901;
 static constexpr uint32_t SEARCH_TIMEOUT = 15000;
 static constexpr uint32_t CONNECT_TIMEOUT = 20000;
 static constexpr uint32_t PAIRING_SEARCH = 120000;
-static constexpr uint32_t REQUEST_LIFETIME = 60000;
 static constexpr uint32_t RETRY_DELAY = 3000;
 static constexpr uint32_t REFUSED_DELAY = 10 * 60 * 1000;
 static constexpr uint8_t MISSES_BEFORE_UNKNOWN = 3;
@@ -37,6 +36,9 @@ void CommanderLink::setup() {
     random_bytes(this->stored_.phone, sizeof(this->stored_.phone));
     this->save_();
   }
+  // A new configured address is not the Commander previously approved.
+  if (this->fixed_address_ != 0 && this->fixed_address_ != this->stored_.address)
+    this->stored_.approved = 0;
   this->next_check_ = this->next_attempt_ = millis() + 5000;
   this->publish_status_(this->stored_.approved ? "Starting" : "Not paired");
 }
@@ -73,42 +75,65 @@ int CommanderLink::selected_level_() const {
   return index.has_value() && *index < LEVEL_COUNT ? static_cast<int>(*index) : -1;
 }
 
+void CommanderLink::stop_hold() {
+  this->requests_.cancel();
+  this->hold_.reset();
+}
+
+void CommanderLink::disarm_() {
+  this->stop_hold();
+  if (this->holding_()) {
+    this->hold_switch_->turn_off();
+    global_preferences->sync();
+  }
+}
+
 void CommanderLink::pair() {
   const uint32_t now = millis();
   this->pairing_ = true;
+  this->disarm_();
+  if (this->phase_ != Phase::IDLE && this->phase_ != Phase::CLOSING)
+    this->close_(now);
+  this->publish_readings_({});
   this->pairing_deadline_ = now + PAIRING_SEARCH;
   this->next_attempt_ = now;
   this->publish_status_("Looking for the Commander");
 }
 
-void CommanderLink::check_now() { this->next_check_ = this->next_attempt_ = millis(); }
+void CommanderLink::check_now() {
+  // The Hold switch also invokes this method on enable. Never let a change
+  // during pairing be restored later on either Commander.
+  if (this->pairing_) {
+    this->disarm_();
+    return;
+  }
+  this->next_check_ = this->next_attempt_ = millis();
+}
 
 void CommanderLink::request_level(int level) {
-  if (level < 0 || level >= LEVEL_COUNT)
+  if (this->pairing_ || level < 0 || level >= LEVEL_COUNT)
     return;
   if (!this->stored_.approved) {
     this->publish_status_("Not paired");
     return;
   }
-  this->requested_level_ = level;
-  this->request_deadline_ = millis() + REQUEST_LIFETIME;
-  this->next_attempt_ = millis();
+  const uint32_t now = millis();
+  this->requests_.set(level, now);
+  this->next_attempt_ = now;
 }
 
 void CommanderLink::plan_(uint32_t now) {
-  if (this->requested_level_ >= 0 && until(this->request_deadline_, now) <= 0) {
-    // Never surprise the driver with an old request.
-    this->requested_level_ = -1;
+  if (this->requests_.expire(now))
     this->publish_status_("Regen not set: Commander not reached");
-  }
   if (this->pairing_ && until(this->pairing_deadline_, now) <= 0) {
+    this->disarm_();
     this->pairing_ = false;
     this->publish_status_("Pairing stopped: could not reach the Commander");
   }
   if (until(this->next_attempt_, now) > 0)
     return;
   if (this->pairing_ ||
-      (this->stored_.approved && (this->requested_level_ >= 0 || until(this->next_check_, now) <= 0)))
+      (this->stored_.approved && (this->requests_.pending() || until(this->next_check_, now) <= 0)))
     this->search_(now);
 }
 
@@ -126,15 +151,20 @@ void CommanderLink::close_(uint32_t now) {
     this->disconnect();
 }
 
+void CommanderLink::publish_readings_(const Report &report) {
+  const int level = level_from_raw(report.regen_raw);
+  if (this->level_sensor_ != nullptr)
+    this->level_sensor_->publish_state(level >= 0 ? level_percent(level) : NAN);
+  if (this->battery_sensor_ != nullptr)
+    this->battery_sensor_->publish_state(report.battery >= 0 ? report.battery : NAN);
+}
+
 void CommanderLink::fail_(const char *status, uint32_t now) {
   if (!this->pairing_)
     this->publish_status_(status);
   if (this->misses_ < MISSES_BEFORE_UNKNOWN && ++this->misses_ == MISSES_BEFORE_UNKNOWN) {
     // Do not keep showing an old reading as if it were current.
-    if (this->level_sensor_ != nullptr)
-      this->level_sensor_->publish_state(NAN);
-    if (this->battery_sensor_ != nullptr)
-      this->battery_sensor_->publish_state(NAN);
+    this->publish_readings_({});
   }
   this->close_(now);
 }
@@ -163,10 +193,11 @@ void CommanderLink::loop() {
       break;
     case Phase::TALKING:
       if (this->state() != ClientState::ESTABLISHED && this->session_.result() == Result::RUNNING) {
-        // An action that went out before the link dropped must not be repeated.
+        // The sent request has already been consumed. Leave newer choices alone.
         if (this->session_.report().action_sent) {
-          this->requested_level_ = -1;
-          this->hold_.note(false, now);
+          if (!this->job_.even_if_unknown)
+            this->hold_.note(false, now);
+          this->publish_readings_(this->session_.report());
         }
         this->fail_("Connection lost", now);
         break;
@@ -326,13 +357,15 @@ void CommanderLink::start_session_() {
   this->job_ = {};
   if (this->pairing_) {
     this->job_.pairing = true;
-  } else if (this->requested_level_ >= 0) {
-    this->job_.level = this->requested_level_;
-    this->job_.even_if_unknown = true;
-  } else if (this->holding_()) {
-    const int level = this->selected_level_();
-    if (level >= 0 && this->hold_.may_send(level, now))
-      this->job_.level = level;
+  } else if (this->requests_.expire(now)) {
+    this->publish_status_("Regen not set: request expired");
+    this->close_(now);
+    return;
+  } else {
+    const int hold_level = this->holding_() ? this->selected_level_() : -1;
+    this->job_ = this->requests_.plan(hold_level);
+    if (!this->job_.even_if_unknown && hold_level >= 0 && !this->hold_.may_send(hold_level, now))
+      this->job_.level = -1;
   }
   uint8_t secret[32];
   char phone[PHONE_ID_LEN + 1];
@@ -341,6 +374,13 @@ void CommanderLink::start_session_() {
   this->phase_ = Phase::TALKING;
   this->session_.start(this->job_, phone, secret, now);
   memset(secret, 0, sizeof(secret));
+}
+
+bool CommanderLink::claim_action(const Job &job, uint32_t now) {
+  if (this->pairing_ || !this->stored_.approved || this->address_ != this->stored_.address ||
+      this->state() != ClientState::ESTABLISHED)
+    return false;
+  return this->requests_.claim(job, this->holding_() ? this->selected_level_() : -1, now);
 }
 
 bool CommanderLink::exchange(Endpoint endpoint, const uint8_t *data, size_t len) {
@@ -358,6 +398,8 @@ void CommanderLink::session_finished_(uint32_t now) {
   const bool was_request = this->job_.level >= 0 && this->job_.even_if_unknown;
 
   if (report.approved && was_pairing) {
+    // Drop any Hold selection made during pairing before saving the new identity.
+    this->disarm_();
     this->stored_.approved = 1;
     this->stored_.address = this->address_;
     this->save_();
@@ -365,43 +407,48 @@ void CommanderLink::session_finished_(uint32_t now) {
   }
   if (report.action_sent && !was_request)
     this->hold_.note(report.action_confirmed, now);
-  // One send per request, whatever came back. Keep a newer choice made meanwhile.
-  if (was_request && (report.action_sent || result == Result::OK) && this->requested_level_ == this->job_.level)
-    this->requested_level_ = -1;
+  if (result == Result::OK)
+    this->requests_.complete(this->job_);
 
-  const int level = level_from_raw(report.regen_raw);
-  if (level >= 0 && this->level_sensor_ != nullptr)
-    this->level_sensor_->publish_state(level_percent(level));
-  if (report.battery >= 0 && this->battery_sensor_ != nullptr)
-    this->battery_sensor_->publish_state(report.battery);
+  // A completed poll replaces each field independently. Do not mix a fresh
+  // regen sample with last trip's battery percentage or vice versa.
+  if (result == Result::OK || result == Result::NO_DATA || result == Result::CANCELLED || report.action_sent) {
+    this->misses_ = 0;
+    this->publish_readings_(report);
+  }
   ESP_LOGD(TAG, "Regen raw %d, battery %d, action sent %s, confirmed %s", report.regen_raw, report.battery,
            YESNO(report.action_sent), YESNO(report.action_confirmed));
 
   switch (result) {
     case Result::OK:
-      this->misses_ = 0;
       if (report.action_confirmed) {
-        this->publish_status_("Regen set");
+        this->publish_status_(report.battery < 0 ? "Regen set, battery unavailable" : "Regen set");
       } else if (report.action_sent) {
         this->publish_status_("Regen sent, but the car did not confirm it");
+      } else if (report.battery < 0) {
+        this->publish_status_(was_pairing ? "Paired, battery unavailable" : "Regen read, battery unavailable");
       } else {
         this->publish_status_(was_pairing ? "Paired" : "OK");
       }
       this->close_(now);
       break;
     case Result::NOT_APPROVED:
+      if (was_pairing)
+        this->disarm_();
+      else
+        this->requests_.cancel();
       this->pairing_ = false;
-      this->requested_level_ = -1;
       this->fail_("Not approved: start pairing again", now);
       this->next_check_ = now + REFUSED_DELAY;
       break;
     case Result::NO_DATA:
-      if (was_pairing && report.approved) {
-        this->publish_status_("Paired, but no regen reading yet");
-        this->close_(now);
-      } else {
-        this->fail_("Connected, but no regen reading (is the car awake?)", now);
-      }
+      this->publish_status_(was_pairing && report.approved ? "Paired, but no regen reading yet"
+                                                          : "Connected, but no regen reading (is the car awake?)");
+      this->close_(now);
+      break;
+    case Result::CANCELLED:
+      this->publish_status_("Regen not sent: request changed or expired");
+      this->close_(now);
       break;
     case Result::ACTION_REJECTED:
       this->fail_("The Commander refused the regen action", now);
